@@ -10,3 +10,7 @@ redeem_link.private.txt
 appsettings*
 member_token*
 kv_extract.json
+
+.worktrees/
+.superpowers/
+
