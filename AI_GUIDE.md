@@ -34,7 +34,7 @@ In MyASUS, open `User Center` → `Member exclusive coupons` and confirm the tar
 If it shows "There are no events or coupons available":
 
 - The app may have created a new `UserCenterPluginModel` instance with an empty `CurrentDeviceSN`;
-- Run `python watch_all_models.py --pid <PID> --sn <SN> --model <MODEL>` or restart the engine to re-scan;
+- Run `python watch_all_models.py --pid <PID> --sn <SN> --model <MODEL> --rescan-interval 3.0` (default rescan is `3.0`s, `0` disables) or restart the engine to re-scan;
 - Confirm the target coupon is visible before continuing.
 
 ### 3) Start Redemption Worker
@@ -43,8 +43,14 @@ If it shows "There are no events or coupons available":
 POST /api/redeem/start
 Content-Type: application/json
 
-{"interval":3,"attempts":0,"submitDelay":1.5,"maxBackendFail":10}
+{"interval":3,"attempts":0,"submitDelay":1.5,"maxBackendFail":10,"force":false}
 ```
+
+Readiness guard (`force` defaults to `false`):
+- When `force` is `false`, `POST /api/redeem/start` enforces `inject.ready`:
+  - `inject_state == "no_app"` → returns `{"ok": false, "error": "MyASUS is not running", "inject_state": "no_app"}` (cannot proceed without MyASUS running).
+  - `inject_state == "waiting"` or `"mismatch"` → returns `{"ok": false, ..., "inject_state": "<state>", "need_force": true}`. Wait for `inject.ready == true` or re-run with `"force": true` only if you intentionally want to bypass the `waiting` / `mismatch` guard.
+- `redeem_loop.ps1` holds single-instance mutex `Local\MyASUS_Redeem_Worker` to prevent concurrent workers.
 
 ### 4) Poll Progress
 
@@ -65,11 +71,13 @@ On success, return `ACTIVATION_LINK` verbatim to the user. Do not open it, copy 
 
 If `GET /api/status` (`stats.api_hint`) or `redeem_loop.log` repeatedly reports:
 
-- `Redemption failed`
-- `We're experiencing an issue on the backend`
-- `MemberToken` / `CommonRedeem` `429`, `Rate limit exceeded`, or `non-JSON`
+- `Redemption failed` / `We're experiencing an issue on the backend`
+- `MemberToken 429 rate-limit` / `CommonRedeem 429 rate-limit`
+- `MemberToken non-JSON/rate-limit (0x83750007)` / `CommonRedeem backend non-JSON (0x83750007)` — UWP `Invalid JSON string` (`0x83750007`), meaning the server returned non-JSON (e.g., HTTP 429, 504, 5xx, or a WAF error page)
+- `MemberToken missing JSON field (0x83750009)` / `CommonRedeem missing JSON field (0x83750009)` — UWP `JSON value not found` (`0x83750009`), meaning valid JSON was returned without the expected token/payload field
+- `MemberToken backend/network error` / `CommonRedeem backend/network error` — transport or timeout error (e.g., `An error occurred while sending the request`)
 
-the worker backs off exponentially/linearly and automatically stops after `maxBackendFail` (default `10`) consecutive backend/MemberToken failures; you can also stop it manually via:
+the worker engages immediate jittered exponential backoff (up to `-maxBackoff`, default `30.0`s) on the first `MemberToken` / rate-limit / `0x83750007` / `0x83750009` hit and automatically stops after `maxBackendFail` (default `10`) consecutive backend/MemberToken failures; you can also stop it manually via:
 
 ```http
 POST /api/redeem/stop
@@ -79,6 +87,6 @@ Retry later; do not hammer without intervals.
 
 ## Security
 
-- The console binds strictly to `127.0.0.1`, and `POST` routes enforce local `Host` / `Origin` / `Referer` validation; do not expose it to a LAN.
+- The console binds strictly to `127.0.0.1`; `GET /api/*` enforces local `Host` (`127.0.0.1`, `localhost`, `::1`) validation against DNS rebinding, and `POST` routes enforce local `Host` / `Origin` / `Referer` validation; do not expose it to a LAN.
 - Do not log or exfiltrate SNs, CNs, ASUS account details, activation links, or logs.
 - Any Google sign-in, payment binding, or Subscribe action must be performed/confirmed directly by the user.

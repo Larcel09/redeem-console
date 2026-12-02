@@ -23,11 +23,11 @@ Do not use this project to impersonate other people's devices, bulk-farm coupons
 
 | File | Purpose |
 |---|---|
-| `myasus_dashboard.py` | Local web console (`127.0.0.1:8765`): MyASUS / daemon / engine / inject readiness indicators, target switching, start/stop redeem, live logs, and latest link |
+| `myasus_dashboard.py` | Local web console (`127.0.0.1:8765`): MyASUS / daemon / engine / inject readiness indicators, `API Hint` display, target switching, start/stop redeem (`Max backend fail`), live log selector (`redeem` / `daemon` / `inject` / `dashboard`), and latest link |
 | `myasus_daemon.py` | Inject supervisor daemon: single-instance mutex, Windows startup install, monitors and restarts the inject engine |
-| `auto_inject.py` | Inject engine: locates `UserCenterPluginModel` in memory and patches `CurrentDeviceSN`/`CurrentDeviceModel` |
-| `redeem_loop.ps1` | UI automation worker: matches Gemini / Google AI Pro / Plus coupons (skipping WEP promotional cards), enters CN, and submits; supports auto-stop on missing target or consecutive backend errors, adaptive backoff, and `MemberToken` rate-limit diagnostics; captures clipboard, saves link, and stops on success |
-| `watch_all_models.py` | Optional multi-instance watcher: keeps all `UserCenterPluginModel` instances patched if the app creates a new instance |
+| `auto_inject.py` | Inject engine: locates `UserCenterPluginModel` in memory and patches `CurrentDeviceSN`/`CurrentDeviceModel` (supports `--no-stdout` when managed via `--log`) |
+| `redeem_loop.ps1` | UI automation worker: single-instance mutex (`Local\MyASUS_Redeem_Worker`), matches Gemini / Google AI Pro / Plus coupons (skipping WEP promotional cards), enters CN, and submits; supports auto-stop on missing target or consecutive backend errors, jittered exponential backoff (default `-maxBackoff 30.0`s), and `MemberToken` / HRESULT diagnostics; captures clipboard, saves link, and stops on success |
+| `watch_all_models.py` | Optional multi-instance watcher: periodically rescans (`--rescan-interval`, default `3.0`s) to keep all `UserCenterPluginModel` instances patched if the app creates a new instance |
 
 ## Branches
 
@@ -40,7 +40,7 @@ Do not use this project to impersonate other people's devices, bulk-farm coupons
 - MyASUS UI language set to **English** (UI automation matches English labels such as `User Center`, `Member exclusive coupons`, `Redeem`, and `Redemption successful`).
 - Python 3.11+ (uses Python standard library only; no third-party `pip` packages required on `main`) and Windows PowerShell (`powershell.exe`).
 - Must run inside the **same interactive Windows login session and privilege level** as `AsusMyASUS.exe` (not as a Windows service).
-- The console binds strictly to `127.0.0.1` with Origin checks on `POST` routes; do not expose it to a LAN or public network.
+- The console binds strictly to `127.0.0.1`, validates local `Host` headers on `GET /api/*` against DNS rebinding, and enforces `Host` / `Origin` / `Referer` checks on `POST` routes; do not expose it to a LAN or public network.
 
 ## Setup
 
@@ -114,32 +114,40 @@ Open `http://127.0.0.1:8765` in your browser.
 
 - **Run `redeem_loop.ps1` via daemon CLI**:
   ```powershell
-  python myasus_daemon.py redeem --cn "<YOUR_CN>" --attempts 30 --background
+  python myasus_daemon.py redeem --cn "<YOUR_CN>" --attempts 30 --interval 3.0 --submit-delay 1.5 --max-backend-fail 10 --background
   ```
 - **Run `auto_inject.py` directly (without daemon)**:
   ```powershell
   python auto_inject.py --sn "<YOUR_SN>" --model-override "<YOUR_MODEL>" --interval 0.003
   ```
+  (Pass `--no-stdout` alongside `--log <path>` when you do not want logs mirrored to stdout; `myasus_daemon.py` enables this automatically.)
 - **Run `watch_all_models.py` (when MyASUS spawns extra `UserCenterPluginModel` instances)**:
   Find the `AsusMyASUS.exe` PID in the dashboard's **MyASUS** card (or via `python myasus_daemon.py status`), then run:
   ```powershell
-  python watch_all_models.py --pid <ASUSMYASUS_PID> --sn "<YOUR_SN>" --model "<YOUR_MODEL>"
+  python watch_all_models.py --pid <ASUSMYASUS_PID> --sn "<YOUR_SN>" --model "<YOUR_MODEL>" --rescan-interval 3.0
   ```
+  `--rescan-interval` defaults to `3.0`s (`0` disables periodic rescans) so newly created `UserCenterPluginModel` instances are discovered and patched automatically.
 
 ### Troubleshooting Setup
 
 - **Inject Status stays on `Waiting to inject...`**: Make sure MyASUS is open and logged in, check that **Daemon** and **Engine** show green PIDs, and inspect `auto_inject.log` / `daemon.log`. If MyASUS runs elevated, run Python from an elevated terminal as well.
 - **Coupons page shows "There are no events or coupons available"**: Wait a few seconds after `Inject Status` turns green, click **Switch Target** to restart the engine and re-scan, or run `watch_all_models.py`.
-- **Repeated `MemberToken` / `We're experiencing an issue on the backend` errors**: The worker backs off automatically (up to `15s`) and stops after `maxBackendFail` (default `10`) consecutive backend/rate-limit errors. Pause and retry later rather than hammering the endpoint, and verify your MyASUS login session is active.
+- **Repeated `MemberToken` / backend / HRESULT errors (`0x83750007`, `0x83750009`)**:
+  - `0x83750007` (`Invalid JSON string`): server returned non-JSON (such as HTTP 429, 504, 5xx, or a WAF page).
+  - `0x83750009` (`JSON value not found`): valid JSON response missing the expected token or payload field.
+  - Network/transport errors (e.g., `An error occurred while sending the request`) are also surfaced in **API Hint**.
+  - The worker engages immediate jittered exponential backoff (up to `-maxBackoff`, default `30.0`s) on the first `MemberToken` / rate-limit / `0x83750007` / `0x83750009` hit and stops automatically after `maxBackendFail` (default `10`) consecutive backend/rate-limit errors. Pause and retry later rather than hammering the endpoint, and verify your MyASUS login session is active.
 
 ## Workflow
 
 1. **Start daemon and switch target**: Enter `SN + Model + CN` and click **Switch Target**, then verify the daemon and inject engine are running.
 2. **Wait for "Inject Status" to turn green**: Open MyASUS and stay on the home screen until **Inject Status** at the top shows green `Ready (HH:MM:SS)`.
 3. **Verify the coupons page**: Navigate to MyASUS User Center → Member exclusive coupons and confirm the target coupon appears (the worker automatically skips `ASUS Premium Care / WEP` promo cards and selects only Gemini / Google AI cards).
-4. **Start redeeming**: With defaults `Interval 3s` (max `60s`) and `Submit delay 1.5s`, click **Start Redeem**.
+4. **Start redeeming**: With defaults `Interval 3s` (max `60s`), `Submit delay 1.5s`, and `Max backend fail 10`, click **Start Redeem**.
+   - By default, `/api/redeem/start` enforces inject readiness (`no_app`, `waiting`, `mismatch` return `ok: false`, prompting confirmation with `force: true` for `waiting`/`mismatch`);
    - If the target coupon is missing consecutively past the threshold (default `20`), the worker stops automatically;
-   - On consecutive failures it backs off automatically (default max `15s`), reads recent `AsusApi_*.log` files to surface `MemberToken` / backend rate-limit hints, and stops automatically after `maxBackendFail` (default `10`) consecutive backend/MemberToken errors; clicking **Stop Redeem** during backoff stops within ~200ms.
+   - On consecutive failures it backs off automatically (jittered exponential up to `30.0`s on rate-limit/HRESULT hits), reads recent `AsusApi_*.log` files to surface `API Hint` diagnostics (`MemberToken` / `CommonRedeem` `429`, `0x83750007`, `0x83750009`, network errors), and stops automatically after `maxBackendFail` (default `10`) consecutive backend/MemberToken errors; clicking **Stop Redeem** during backoff stops within ~200ms.
+   - Use the **Log** dropdown (`redeem` / `daemon` / `inject` / `dashboard`) to inspect live logs directly in the console.
 5. **Wait for success**: Once `Redemption successful` is detected, the worker stops automatically and:
    - Writes `ACTIVATION_LINK=...` to `redeem_loop.log`;
    - Saves `activation_link_<SN>.txt`;
@@ -153,7 +161,7 @@ Open `http://127.0.0.1:8765` in your browser.
 | GET | `/api/status` | Daemon / engine / app / inject readiness / worker / config / stats / latest link |
 | GET | `/api/logs?name=redeem&tail=100` | Tail logs (`redeem` / `daemon` / `dashboard` / `inject`) |
 | POST | `/api/switch` | `{sn, model, cn}` → switch injection target |
-| POST | `/api/redeem/start` | `{interval, attempts, submitDelay, maxBackendFail}` → start worker |
+| POST | `/api/redeem/start` | `{interval, attempts, submitDelay, maxBackendFail, force}` → start worker (`force` optional, default `false`; returns `need_force: true` if inject is `waiting`/`mismatch`) |
 | POST | `/api/redeem/stop` | Stop worker |
 | POST | `/api/daemon/start` / `/api/daemon/stop` | Start or stop daemon |
 | POST | `/api/logs/clear` | Clear `redeem_loop.log` |
