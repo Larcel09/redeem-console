@@ -837,7 +837,7 @@ def is_local_request(headers):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MyASUSDashboard/1.0"
+    server_version = "MyASUSDashboard/1.5"
 
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, (dict, list)):

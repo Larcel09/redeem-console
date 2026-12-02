@@ -1,11 +1,13 @@
 # Redeem Console
 
-> **Version & History Reset Notice (for Users and AI Agents)**
-> - **Current stable version**: `v1.0.1` (`main` branch)
-> - **v1.0.1 changes**: The ASUS `ActivityList` query endpoint has been closed, so the Probe / coupon-type query feature was removed; memory injection and UI redemption remain unchanged.
-> - **History force-push timestamp**: `2026-12-01 03:10 (UTC+8)` (`2026-12-01T03:10:00+08:00`)
-> - **Mandatory sync rule**: This repository underwent a squashed force-push on `2026-12-01 03:10 (UTC+8)`. **If your local clone/pull predates that timestamp, even with the same version tag, re-clone or run the following commands to force-sync** (untracked `kv_extract.json` and `daemon_config.json` will be preserved):
->
+> **Version Notice (`v1.5.0`)**
+> - **Current stable version**: `v1.5.0` (`main` branch)
+> - **What's new in `v1.5.0`**:
+>   - **Injector & GC safety (`auto_inject.py`, `watch_all_models.py`)**: Live memory-region refresh during discovery, overlap-safe chunk scanning, multi-model discovery across all configured models, `.NET` GC-move guards (`ensure_remote_string` + `is_valid_model_field`) to prevent heap/UIAutomation corruption, automatic same-PID reconnect, and periodic rescan (`--rescan-interval 3.0`) in `watch_all_models.py`.
+>   - **Redeem worker reliability (`redeem_loop.ps1`)**: Single-instance mutex (`Local\MyASUS_Redeem_Worker`), exact UWP HRESULT diagnostics (`0x83750007`, `0x83750009`, transport errors) with 100-line UTF-8 log tailing, immediate jittered exponential backoff (`-maxBackoff 30.0`), stop-flag race protection, 4-stage window lookup (`MainWindowHandle` → UIA `ProcessId` → Win32 `EnumWindows` → UIA `Name`) with desktop/session diagnostics, and unhandled-error logging.
+>   - **Daemon & Dashboard hardening (`myasus_daemon.py`, `myasus_dashboard.py`)**: Fixed Windows Startup `.vbs` quoting, eliminated duplicate engine logs (`--no-stdout`), safe CLI redeem defaults (`3.0s / 1.5s / 10`), immediate daemon startup/mutex-conflict error reporting, thread-safe logging/rotation with poll-spam suppression, `GET /api/*` local `Host` DNS-rebinding guard, `/api/redeem/start` inject-readiness guard (`force` / `need_force`), and Web UI controls (`Max backend fail`, `API Hint`, multi-log viewer).
+>   - **Automated tests (`tests/`)**: Added 25 unit and integration tests covering Python components and PowerShell worker helpers (`pytest -v`).
+> - **Removed since `v1.0.1`**: ASUS closed the `ActivityList` query endpoint, so coupon-type probing (`POST /api/probe`, `kv_extract.json`) is not included on `main`.
 
 Local Windows console for switching injected SN/model targets, running the UI redemption worker, and capturing the Google activation link upon success.
 
@@ -31,7 +33,7 @@ Do not use this project to impersonate other people's devices, bulk-farm coupons
 
 ## Branches
 
-- **`main` (current stable line)**: UI-automation console based on `v1.0.1`.
+- **`main` (current stable line)**: UI-automation console (`v1.5.0`).
 - **`feat/direct-common-redeem` (experimental branch)**: Headless direct API (`CommonRedeem`) test branch that does not drive keyboard/mouse; contains direct API experimental code maintained alongside `main`.
 
 ## Environment
@@ -131,7 +133,9 @@ Open `http://127.0.0.1:8765` in your browser.
 ### Troubleshooting Setup
 
 - **Inject Status stays on `Waiting to inject...`**: Make sure MyASUS is open and logged in, check that **Daemon** and **Engine** show green PIDs, and inspect `auto_inject.log` / `daemon.log`. If MyASUS runs elevated, run Python from an elevated terminal as well.
-- **Coupons page shows "There are no events or coupons available"**: Wait a few seconds after `Inject Status` turns green, click **Switch Target** to restart the engine and re-scan, or run `watch_all_models.py`.
+- **Start Daemon reports `Another myasus_daemon.py instance is already running`**: An existing daemon from another terminal or checkout is holding `Local\MyASUS_Inject_Daemon`; run `python myasus_daemon.py stop` in that folder (or end the old `pythonw.exe` process) before starting again.
+- **`MyASUS is running but its window is not accessible` (e.g. `desktop='exebox-...'`, `root_windows=0`)**: Launch `myasus_dashboard.py` from a normal interactive Windows Terminal / PowerShell on your main Windows desktop (`desktop='Default'`), not from a sandboxed or isolated IDE desktop, and ensure the MyASUS window is open (not minimized to tray).
+- **Coupons page shows "There are no events or coupons available"**: Verify your target `SN` / `Model` spelling, wait a few seconds after `Inject Status` turns green, click **Switch Target** to restart the engine and re-scan, or run `watch_all_models.py`.
 - **Repeated `MemberToken` / backend / HRESULT errors (`0x83750007`, `0x83750009`)**:
   - `0x83750007` (`Invalid JSON string`): server returned non-JSON (such as HTTP 429, 504, 5xx, or a WAF page).
   - `0x83750009` (`JSON value not found`): valid JSON response missing the expected token or payload field.
@@ -166,9 +170,20 @@ Open `http://127.0.0.1:8765` in your browser.
 | POST | `/api/daemon/start` / `/api/daemon/stop` | Start or stop daemon |
 | POST | `/api/logs/clear` | Clear `redeem_loop.log` |
 
+## Testing
+
+The runtime has zero third-party dependencies. For development/testing with `pytest` installed:
+
+```powershell
+pytest -v
+python -m py_compile auto_inject.py myasus_daemon.py myasus_dashboard.py watch_all_models.py
+```
+
+The test suite covers daemon startup VBS syntax (`cscript.exe`), memory injection GC safety & multi-model discovery, watcher periodic rescan, PowerShell worker HRESULT classification/backoff/mutex/window fallback, and local dashboard security & thread-safe logging.
+
 ## Excluded Files
 
-- `daemon_config.json`, logs, `*.pid`, `*.stop`, `activation_link_*.txt`, `appsettings*`, `member_token*`, and personal device lists/SNs/CNs/links. `kv_extract.json` is only used by the experimental direct-API branch and is no longer part of `main` (`v1.0.1`).
+- `daemon_config.json`, logs, `*.pid`, `*.stop`, `activation_link_*.txt`, `appsettings*`, `member_token*`, and personal device lists/SNs/CNs/links. `kv_extract.json` is only used by the experimental direct-API branch and is not part of `main` (`v1.5.0`).
 
 ## Known Limitations
 
