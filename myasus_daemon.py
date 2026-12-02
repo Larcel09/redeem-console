@@ -195,7 +195,7 @@ def acquire_mutex():
     return h
 
 
-def spawn_engine(cfg):
+def build_engine_cmd(cfg):
     cmd = [
         cfg["python"],
         cfg["engine"],
@@ -203,11 +203,19 @@ def spawn_engine(cfg):
         cfg["sn"],
         "--interval",
         str(cfg["interval"]),
+        "--log",
+        cfg.get("log") or ENGINE_LOG,
+        "--no-stdout",
     ]
     if cfg.get("model"):
         cmd += ["--model-override", cfg["model"]]
     if cfg.get("discover_models"):
         cmd += ["--discover-models", ",".join(cfg["discover_models"])]
+    return cmd
+
+
+def spawn_engine(cfg):
+    cmd = build_engine_cmd(cfg)
     rotate(cfg["stdout_log"])
     f = open(cfg["stdout_log"], "ab", buffering=0)
     try:
@@ -339,16 +347,20 @@ def request_stop(wait=True):
             break
 
 
+def build_startup_vbs(pythonw, script_path):
+    return (
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        'sh.Run """%s"" ""%s"" start", 0, False\r\n'
+        % (pythonw, script_path)
+    )
+
+
 def install():
     cfg = load_cfg()
     pythonw = cfg["pythonw"] if os.path.exists(cfg["pythonw"]) else cfg["python"]
     try:
         os.makedirs(STARTUP_DIR, exist_ok=True)
-        vbs = (
-            'Set sh = CreateObject("WScript.Shell")\r\n'
-            'sh.Run """%s"" """%s"" start", 0, False\r\n'
-            % (pythonw, os.path.abspath(__file__))
-        )
+        vbs = build_startup_vbs(pythonw, os.path.abspath(__file__))
         with open(VBS_PATH, "w", encoding="utf-8") as f:
             f.write(vbs)
         log("installed startup: %s" % VBS_PATH)
@@ -428,16 +440,15 @@ def switch(sn=None, model=None, cn=None):
     return 0
 
 
-def redeem(cn=None, attempts=30, background=False):
-    cfg = load_cfg()
-    cn = (cn or cfg.get("cn") or "").strip()
-    if not cn:
-        print("CN is required (pass --cn or set cn in daemon_config.json)")
-        return 1
-    script = os.path.join(BASE, "redeem_loop.ps1")
-    if not os.path.exists(script):
-        print("redeem_loop.ps1 not found: %s" % script)
-        return 1
+def build_redeem_cmd(
+    cfg,
+    script,
+    cn,
+    attempts=30,
+    interval=3.0,
+    submit_delay=1.5,
+    max_backend_fail=10,
+):
     cmd = [
         "powershell.exe",
         "-NoProfile",
@@ -449,12 +460,50 @@ def redeem(cn=None, attempts=30, background=False):
         cn,
         "-maxAttempts",
         str(attempts),
+        "-interval",
+        str(interval),
+        "-submitDelay",
+        str(submit_delay),
+        "-maxBackendFail",
+        str(max_backend_fail),
     ]
     if cfg.get("sn"):
         cmd += ["-sn", str(cfg["sn"]).strip()]
     if cfg.get("model"):
         cmd += ["-model", str(cfg["model"]).strip()]
-    log("redeem start cn=%s attempts=%d background=%s" % (cn, attempts, background))
+    return cmd
+
+
+def redeem(
+    cn=None,
+    attempts=30,
+    background=False,
+    interval=3.0,
+    submit_delay=1.5,
+    max_backend_fail=10,
+):
+    cfg = load_cfg()
+    cn = (cn or cfg.get("cn") or "").strip()
+    if not cn:
+        print("CN is required (pass --cn or set cn in daemon_config.json)")
+        return 1
+    script = os.path.join(BASE, "redeem_loop.ps1")
+    if not os.path.exists(script):
+        print("redeem_loop.ps1 not found: %s" % script)
+        return 1
+    cmd = build_redeem_cmd(
+        cfg,
+        script,
+        cn,
+        attempts=attempts,
+        interval=interval,
+        submit_delay=submit_delay,
+        max_backend_fail=max_backend_fail,
+    )
+    log(
+        "redeem start cn=%s attempts=%d interval=%.2f submit_delay=%.2f max_backend_fail=%d background=%s"
+        % (cn, attempts, interval, submit_delay, max_backend_fail, background)
+    )
     flags = CREATE_NO_WINDOW if background else 0
     try:
         p = subprocess.Popen(cmd, creationflags=flags, close_fds=True)
@@ -484,6 +533,9 @@ def main():
     rd = sub.add_parser("redeem")
     rd.add_argument("--cn")
     rd.add_argument("--attempts", type=int, default=30)
+    rd.add_argument("--interval", type=float, default=3.0)
+    rd.add_argument("--submit-delay", type=float, default=1.5)
+    rd.add_argument("--max-backend-fail", type=int, default=10)
     rd.add_argument("--background", action="store_true")
     args = ap.parse_args()
     cmd = args.cmd or "status"
@@ -502,7 +554,14 @@ def main():
     if cmd == "switch":
         return switch(args.sn, args.model, args.cn)
     if cmd == "redeem":
-        return redeem(args.cn, args.attempts, args.background)
+        return redeem(
+            args.cn,
+            args.attempts,
+            args.background,
+            args.interval,
+            args.submit_delay,
+            args.max_backend_fail,
+        )
     if cmd == "config":
         print(json.dumps(load_cfg(), ensure_ascii=False, indent=2))
         return 0

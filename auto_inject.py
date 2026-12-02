@@ -58,10 +58,17 @@ kernel32.CloseHandle.argtypes = [wt.HANDLE]
 
 log = logging.getLogger('auto_inject')
 
-def setup_logging(path):
+def setup_logging(path, console=True):
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
     log.setLevel(logging.DEBUG)
     fmt = logging.Formatter('%(asctime)s %(levelname)s %(message)s', '%H:%M:%S')
-    sh = logging.StreamHandler(sys.stdout); sh.setFormatter(fmt); log.addHandler(sh)
+    if console:
+        sh = logging.StreamHandler(sys.stdout); sh.setFormatter(fmt); log.addHandler(sh)
     if path:
         log_dir = os.path.dirname(os.path.abspath(path))
         if log_dir:
@@ -387,9 +394,10 @@ def main():
     ap.add_argument('--interval', type=float, default=0.003)
     ap.add_argument('--duration', type=float, default=0, help='0 = forever')
     ap.add_argument('--log', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'auto_inject.log'))
+    ap.add_argument('--no-stdout', action='store_true', help='do not mirror logs to stdout')
     ap.add_argument('--launch', action='store_true', help='launch MyASUS if it is not running')
     args = ap.parse_args()
-    setup_logging(args.log)
+    setup_logging(args.log, console=not args.no_stdout)
     if not args.sn:
         log.error('--sn is required')
         return 2
