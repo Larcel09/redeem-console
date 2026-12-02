@@ -46,6 +46,9 @@ def _patch_field_slot(mp, addr, obj_addr, expected_text, mt, label, base_field):
     if cur is None:
         return obj_addr, False
     if mp.str_at(cur, mt) != expected_text:
+        if not ai.is_valid_model_field(mp, base_field, mt):
+            print("%s field %#x moved by GC; dropping" % (label, base_field), flush=True)
+            return obj_addr, False
         obj_addr, recreated = ai.ensure_remote_string(mp, obj_addr, expected_text, mt)
         if recreated:
             print("%s recreated remote string %#x" % (label, obj_addr), flush=True)

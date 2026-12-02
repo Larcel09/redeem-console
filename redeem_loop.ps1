@@ -44,18 +44,98 @@ function Write-Log([string]$msg) {
     Write-Host $line
 }
 
-function Get-MyAsusWindowFromCandidates($handles, [scriptblock]$fromHandle, [scriptblock]$fallbackWindow) {
+if (-not ('RedeemWin32' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class RedeemWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+    public static IntPtr[] FindTopWindowsForPids(uint[] targetPids) {
+        var pidSet = new HashSet<uint>(targetPids ?? new uint[0]);
+        var visible = new List<IntPtr>();
+        var hidden = new List<IntPtr>();
+        EnumWindows((hWnd, lParam) => {
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (!pidSet.Contains(pid)) return true;
+            if (IsWindowVisible(hWnd)) {
+                visible.Add(hWnd);
+            } else {
+                var sb = new StringBuilder(128);
+                if (GetWindowText(hWnd, sb, sb.Capacity) > 0) {
+                    hidden.Add(hWnd);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        visible.AddRange(hidden);
+        return visible.ToArray();
+    }
+
+    public static string GetCurrentDesktopName() {
+        try {
+            IntPtr desk = GetThreadDesktop(GetCurrentThreadId());
+            var sb = new StringBuilder(256);
+            int needed = 0;
+            if (GetUserObjectInformationW(desk, 2, sb, sb.Capacity, out needed)) {
+                return sb.ToString();
+            }
+        } catch {}
+        return "";
+    }
+}
+'@
+}
+
+$script:LastWindowLookupErrors = @()
+
+function Get-MyAsusWindowFromCandidates($handles, [scriptblock]$fromHandle, [scriptblock]$fallbackWindow = $null, $fallbackLookups = $null) {
+    $script:LastWindowLookupErrors = @()
     foreach ($h in @($handles)) {
         if ($null -eq $h -or $h -eq [IntPtr]::Zero) { continue }
         try {
             $el = & $fromHandle $h
             if ($el) { return $el }
-        } catch {}
+        } catch {
+            $script:LastWindowLookupErrors += ("FromHandle($h): $($_.Exception.Message)")
+        }
     }
-    if ($fallbackWindow) {
+    $lookups = @()
+    if ($fallbackLookups) { $lookups += @($fallbackLookups) }
+    if ($fallbackWindow) { $lookups += $fallbackWindow }
+    foreach ($fn in $lookups) {
+        if (-not $fn) { continue }
         try {
-            return (& $fallbackWindow)
-        } catch {}
+            $el = & $fn
+            if ($el) { return $el }
+        } catch {
+            $script:LastWindowLookupErrors += ("Fallback: $($_.Exception.Message)")
+        }
     }
     return $null
 }
@@ -63,19 +143,59 @@ function Get-MyAsusWindowFromCandidates($handles, [scriptblock]$fromHandle, [scr
 function Get-MyAsusWindow {
     $procs = @(Get-Process AsusMyASUS -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return $null }
+    $pids = @($procs | ForEach-Object { [uint32]$_.Id })
     $handles = @($procs | ForEach-Object { $_.MainWindowHandle })
     $fromHandle = {
         param($h)
         [System.Windows.Automation.AutomationElement]::FromHandle($h)
     }
-    $fallback = {
+    $byPidUia = {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        if (-not $root) { return $null }
+        foreach ($pidVal in $pids) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$pidVal)
+            $found = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond)
+            if ($found) { return $found }
+        }
+        return $null
+    }
+    $byEnumWindows = {
+        $hwnds = [RedeemWin32]::FindTopWindowsForPids($pids)
+        foreach ($hw in @($hwnds)) {
+            if ($null -eq $hw -or $hw -eq [IntPtr]::Zero) { continue }
+            try {
+                $el = [System.Windows.Automation.AutomationElement]::FromHandle($hw)
+                if ($el) { return $el }
+            } catch {
+                $script:LastWindowLookupErrors += ("EnumWindows($hw): $($_.Exception.Message)")
+            }
+        }
+        return $null
+    }
+    $byNameUia = {
         $root = [System.Windows.Automation.AutomationElement]::RootElement
         if (-not $root) { return $null }
         $cond = New-Object System.Windows.Automation.PropertyCondition(
             [System.Windows.Automation.AutomationElement]::NameProperty, 'MyASUS')
         return $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond)
     }
-    return Get-MyAsusWindowFromCandidates -handles $handles -fromHandle $fromHandle -fallbackWindow $fallback
+    return Get-MyAsusWindowFromCandidates -handles $handles -fromHandle $fromHandle -fallbackLookups @($byPidUia, $byEnumWindows, $byNameUia)
+}
+
+function Get-MyAsusWindowDiagnostics($runningProcs) {
+    $procInfo = @($runningProcs | ForEach-Object { "pid=$($_.Id),hwnd=$($_.MainWindowHandle),sess=$($_.SessionId),title='$($_.MainWindowTitle)'" }) -join '; '
+    $selfSess = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { -1 }
+    $desk = try { [RedeemWin32]::GetCurrentDesktopName() } catch { '' }
+    $rootCount = -1
+    try {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        if ($root) {
+            $rootCount = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition).Count
+        }
+    } catch {}
+    $errs = if ($script:LastWindowLookupErrors.Count -gt 0) { "; errs=[$($script:LastWindowLookupErrors -join ' | ')]" } else { '' }
+    return "worker_sess=$selfSess desktop='$desk' root_windows=$rootCount procs=[$procInfo]$errs"
 }
 
 function Find-ById($win, [string]$id) {
@@ -377,7 +497,8 @@ if ($MyInvocation.InvocationName -ne '.') {
                 if (-not $win) {
                     $running = @(Get-Process AsusMyASUS -ErrorAction SilentlyContinue)
                     if ($running.Count -gt 0) {
-                        Write-Log 'MyASUS is running but its window is not accessible (minimized/hidden or elevated); open/restore MyASUS window and retry; stop'
+                        $diag = Get-MyAsusWindowDiagnostics $running
+                        Write-Log "MyASUS is running but its window is not accessible ($diag); open/restore MyASUS window in the same desktop session and retry; stop"
                     } else {
                         Write-Log 'MyASUS not running; stop'
                     }

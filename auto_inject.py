@@ -301,6 +301,23 @@ def ensure_remote_string(mp, obj_addr, expected_text, mt):
         return obj_addr, False
     return mp.create_remote_string(expected_text, mt), True
 
+def is_valid_model_field(mp, field_addr, mt):
+    """Verify field_addr still matches the 6-string UserCenterPluginModel layout (GC-move guard)."""
+    vals = [mp.q(field_addr + off) for off in (0, 8, 16, 24, 32, 40)]
+    if any(v is None for v in vals):
+        return False
+    # Slot 0 (CurrentDeviceSN) may be null (0) or a valid System.String; slots 1..5 must be valid System.Strings.
+    if vals[0] != 0 and (mp.q(vals[0]) != mt or mp.str_at(vals[0], mt) is None):
+        return False
+    if any(v == 0 for v in vals[1:]):
+        return False
+    if mp.q(vals[1]) != mt or mp.str_at(vals[1], mt) != '':
+        return False
+    for v in vals[2:]:
+        if mp.q(v) != mt or mp.str_at(v, mt) is None:
+            return False
+    return True
+
 def run_for_pid(pid, args, deadline):
     log.info('attaching to AsusMyASUS pid=%d', pid)
     try:
@@ -374,6 +391,10 @@ def run_for_pid(pid, args, deadline):
                 if s == args.sn:
                     last_good = cur
                     continue
+                if not is_valid_model_field(mp, f, mt):
+                    log.warning('field %#x no longer matches UserCenterPluginModel (GC moved object); dropping', f)
+                    fields.remove(f)
+                    continue
                 try:
                     last_good, recreated = ensure_remote_string(mp, last_good, args.sn, mt)
                     if recreated:
@@ -392,6 +413,10 @@ def run_for_pid(pid, args, deadline):
                         continue
                     curm_str = mp.str_at(curm, mt)
                     if curm_str != args.model_override:
+                        if not is_valid_model_field(mp, f, mt):
+                            log.warning('field %#x no longer matches UserCenterPluginModel (GC moved object); dropping', f)
+                            fields.remove(f)
+                            continue
                         try:
                             model_obj, recreated = ensure_remote_string(mp, model_obj, args.model_override, mt)
                             if recreated:

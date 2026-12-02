@@ -271,3 +271,46 @@ def test_main_reconnects_same_pid_after_run_for_pid_returns(monkeypatch, tmp_pat
     assert rc == 0
     assert run_calls == [4242, 4242]
     assert 2 in sleeps
+
+
+def test_run_for_pid_drops_gc_reused_field_without_corrupting_other_object(monkeypatch):
+    mp = _make_base_process()
+    heap_base = 0x10000000
+    mp.add_region(heap_base, 0x2000)
+
+    empty_ptr = _write_dotnet_string(mp, heap_base + 0x100, "")
+    orig_model_ptr = _write_dotnet_string(mp, heap_base + 0x200, "ORIGMODEL")
+    field_addr = heap_base + 0x800
+    _write_model_instance(mp, field_addr, empty_ptr, empty_ptr, orig_model_ptr)
+
+    # Simulate another .NET object (e.g. WPF AutomationPeer) with a different MethodTable.
+    other_mt = IMAGE_BASE + 0x2000
+    other_obj_ptr = heap_base + 0x1200
+    mp.write(other_obj_ptr, struct.pack("<Q", other_mt))
+
+    now = [1000.0]
+    gc_reused = [False]
+
+    def fake_sleep(dt):
+        now[0] += dt
+        if not gc_reused[0]:
+            # Simulate .NET GC moving UserCenterPluginModel away and reusing field_addr for AutomationPeer refs.
+            mp.write(field_addr, struct.pack("<QQQ", other_obj_ptr, other_obj_ptr, other_obj_ptr))
+            gc_reused[0] = True
+
+    monkeypatch.setattr(auto_inject, "MemProcess", lambda pid: mp)
+    monkeypatch.setattr(auto_inject, "time", types.SimpleNamespace(time=lambda: now[0], sleep=fake_sleep))
+
+    args = types.SimpleNamespace(
+        sn="TESTSN000000001",
+        model="ORIGMODEL",
+        model_override="TESTMODEL",
+        discover_models="",
+        interval=0.01,
+    )
+    auto_inject.run_for_pid(19496, args, deadline=1010.0)
+
+    assert gc_reused[0] is True
+    # Must NOT overwrite the GC-reused AutomationPeer slot with a System.String pointer!
+    assert mp.q(field_addr) == other_obj_ptr
+    assert mp.q(field_addr + 16) == other_obj_ptr

@@ -249,9 +249,29 @@ Invoke-Test 'test_get_myasus_window_does_not_throw_on_zero_mainwindowhandle' {
     Assert-True (-not $threw) 'Get-MyAsusWindow must not throw when AsusMyASUS MainWindowHandle is IntPtr.Zero'
 }
 
+Invoke-Test 'test_window_lookup_runs_ordered_fallbacks_pid_then_enum_then_name' {
+    $fromHandle = {
+        param($h)
+        if ($h -eq [IntPtr]::Zero) { throw 'hwnd cannot be IntPtr.Zero or null.' }
+        return "WIN_$h"
+    }
+    $gotPid = Get-MyAsusWindowFromCandidates -handles @([IntPtr]::Zero) -fromHandle $fromHandle -fallbackLookups @(
+        { return 'PID_MATCH_WIN' },
+        { return 'NAME_MATCH_WIN' }
+    )
+    Assert-Equal $gotPid 'PID_MATCH_WIN' 'first matching fallback (PID) should win'
+
+    $gotSecond = Get-MyAsusWindowFromCandidates -handles @([IntPtr]::Zero) -fromHandle $fromHandle -fallbackLookups @(
+        { return $null },
+        { return 'ENUM_WINDOWS_MATCH' },
+        { return 'NAME_MATCH_WIN' }
+    )
+    Assert-Equal $gotSecond 'ENUM_WINDOWS_MATCH' 'second fallback (EnumWindows) should run when first returns null'
+}
+
 if ($failures -gt 0) {
     Write-Host ("FAILED: {0} test(s)" -f $failures)
     exit 1
 }
-Write-Host 'ALL 12 TESTS PASSED'
+Write-Host 'ALL 13 TESTS PASSED'
 exit 0

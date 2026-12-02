@@ -202,3 +202,34 @@ def test_patch_field_slot_returns_false_and_logs_on_write_failure(monkeypatch, c
     assert new_obj == sn_ptr
     assert "SN rewrite" not in out
     assert "failed" in out.lower()
+
+
+def test_patch_field_slot_drops_gc_reused_field_without_writing(capsys):
+    mp = _make_base_process()
+    heap_base = 0x10000000
+    mp.add_region(heap_base, 0x2000)
+
+    sn_ptr = _write_dotnet_string(mp, heap_base + 0x300, "TESTSN000000001")
+    other_mt = 0x7FF000000000 + 0x2000
+    other_obj_ptr = heap_base + 0x1200
+    mp.write(other_obj_ptr, struct.pack("<Q", other_mt))
+
+    # field_addr holds non-String pointers (GC reused memory for another .NET object).
+    field_addr = heap_base + 0x800
+    mp.write(field_addr, struct.pack("<QQQ", other_obj_ptr, other_obj_ptr, other_obj_ptr))
+
+    new_obj, ok = watch_all_models._patch_field_slot(
+        mp,
+        field_addr,
+        sn_ptr,
+        "TESTSN000000001",
+        STRING_MT,
+        "SN",
+        field_addr,
+    )
+    out = capsys.readouterr().out
+
+    assert ok is False
+    assert new_obj == sn_ptr
+    assert mp.q(field_addr) == other_obj_ptr
+    assert "SN rewrite" not in out
