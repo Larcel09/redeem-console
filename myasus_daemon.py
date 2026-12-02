@@ -4,7 +4,7 @@
 MyASUS Inject Daemon
 ====================
 
-Supervises tools/auto_inject.py so the SN / model injection survives:
+Supervises auto_inject.py so the SN / model injection survives:
   - MyASUS restarts
   - engine crashes
   - config switches (foreground can change the active SN while the daemon
@@ -137,11 +137,18 @@ def load_cfg():
 
 
 def save_cfg(cfg):
+    tmp = CONFIG + ".tmp"
     try:
-        with open(CONFIG, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG)
     except Exception as e:
         log("save config failed: %r" % (e,))
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def find_pids(exe="AsusMyASUS.exe"):
@@ -172,7 +179,8 @@ def pid_alive(pid):
 
 def read_pid():
     try:
-        return int(open(PID_FILE, "r", encoding="utf-8").read().strip())
+        with open(PID_FILE, "r", encoding="utf-8-sig") as f:
+            return int(f.read().strip().lstrip("\ufeff"))
     except Exception:
         return None
 
@@ -252,6 +260,9 @@ def supervisor():
                 break
             cfg = load_cfg()
             if not cfg.get("sn"):
+                if child is not None:
+                    stop_child(child)
+                    child = None
                 log("no SN configured; edit %s" % CONFIG)
                 time.sleep(5)
                 continue
@@ -260,6 +271,12 @@ def supervisor():
             except OSError:
                 mtime = None
             if last_mtime is not None and mtime != last_mtime:
+                time.sleep(0.3)
+                cfg = load_cfg()
+                try:
+                    mtime = os.path.getmtime(CONFIG)
+                except OSError:
+                    pass
                 log("config changed; restarting engine")
                 stop_child(child)
                 child = None
@@ -284,7 +301,10 @@ def supervisor():
                     except Exception as e:
                         log("guard launch failed: %r" % (e,))
                     last_launch = time.time()
-            time.sleep(2)
+            for _ in range(4):
+                if os.path.exists(STOP_FILE):
+                    break
+                time.sleep(0.5)
     except KeyboardInterrupt:
         log("interrupted")
     finally:
@@ -392,11 +412,11 @@ def status():
 def switch(sn=None, model=None, cn=None):
     cfg = load_cfg()
     if sn:
-        cfg["sn"] = sn
+        cfg["sn"] = sn.strip()
     if model:
-        cfg["model"] = model
+        cfg["model"] = model.strip()
     if cn:
-        cfg["cn"] = cn
+        cfg["cn"] = cn.strip()
     save_cfg(cfg)
     log("switch -> SN=%s MODEL=%s CN=%s" % (cfg["sn"], cfg["model"], cfg["cn"]))
     pid = read_pid()
@@ -410,7 +430,10 @@ def switch(sn=None, model=None, cn=None):
 
 def redeem(cn=None, attempts=30, background=False):
     cfg = load_cfg()
-    cn = cn or cfg.get("cn") or "<CN>"
+    cn = (cn or cfg.get("cn") or "").strip()
+    if not cn:
+        print("CN is required (pass --cn or set cn in daemon_config.json)")
+        return 1
     script = os.path.join(BASE, "redeem_loop.ps1")
     if not os.path.exists(script):
         print("redeem_loop.ps1 not found: %s" % script)
@@ -427,6 +450,10 @@ def redeem(cn=None, attempts=30, background=False):
         "-maxAttempts",
         str(attempts),
     ]
+    if cfg.get("sn"):
+        cmd += ["-sn", str(cfg["sn"]).strip()]
+    if cfg.get("model"):
+        cmd += ["-model", str(cfg["model"]).strip()]
     log("redeem start cn=%s attempts=%d background=%s" % (cn, attempts, background))
     flags = CREATE_NO_WINDOW if background else 0
     try:

@@ -1,39 +1,19 @@
 # AI Operator Guide
 
-你在操作一个**本地** Redeem Console：`http://127.0.0.1:8765`。
+You are operating a **local** Redeem Console at `http://127.0.0.1:8765`.
 
-目标：给定 `SN / 型号 / CN`，判断是 Plus 还是 Pro，驱动 ASUS 兑换 worker，拿到 Google 激活链接并返回给用户。
+Goal: Given `SN / Model / CN`, switch the injection target, drive the ASUS redemption worker, and return the captured Google activation link to the user upon success. Starting in `v1.0.1`, ASUS has closed the `ActivityList` query endpoint, so this repository no longer includes `POST /api/probe` or `kv_extract.json`.
 
-**绝对不要**打开、点击、激活、订阅或分享这个链接；只做捕获和返回。
+**Never** open, click, activate, subscribe to, or share the activation link; only capture and return it.
 
-## 前置条件
+## Prerequisites
 
-- MyASUS 正在运行并已登录。
-- 注入守护器和控制台正在运行。
-- 如果要用 Probe，`kv_extract.json` 必须存在（ASUS App 密钥，不包含在本仓库，勿公开）；格式见 `kv_extract.example.json`，说明见 `KV_EXTRACT.md`。
+- MyASUS is running and signed in.
+- The inject daemon (`myasus_daemon.py`) and web console (`myasus_dashboard.py`) are running.
 
-## 标准流程
+## Standard Workflow
 
-### 1) 查询券类型（只读）
-
-```http
-POST /api/probe
-Content-Type: application/json
-
-{"sn":"<SN>","model":"<MODEL>"}
-```
-
-返回：
-
-```json
-{"ok":true,"event_keys":["Gemini_AI_Pro"],"result":"1","location":"US","redeem_state":1}
-```
-
-- `Gemini_AI_Pro` = Pro
-- `Google_AI_Plus` = Plus
-- `redeem_state`: `1` = 可兑换；`2` = 已兑换/已领取；`4` = 异常/中断（可重试）；其他值按锁定/异常处理。
-
-### 2) 切换注入目标
+### 1) Switch Injection Target
 
 ```http
 POST /api/switch
@@ -42,60 +22,63 @@ Content-Type: application/json
 {"sn":"<SN>","model":"<MODEL>","cn":"<CN>"}
 ```
 
-等待 `/api/status` 的 `config` 变成目标值，并观察 `GET /api/logs?name=daemon` 出现新的 `engine started`。
+Wait for `GET /api/status` to show:
+- `config` updated to the target values;
+- `inject.ready` is `true` (`inject.state == "ready"`);
+- `GET /api/logs?name=daemon` shows a new `engine started` entry.
 
-### 3) 确认券页
+### 2) Verify Coupons Page
 
-在 MyASUS 里确认 Member exclusive coupons 显示目标券。
+In MyASUS, open `User Center` → `Member exclusive coupons` and confirm the target coupon (Gemini / Google AI Pro or Plus) is visible.
 
-如果显示 “There are no events or coupons available”：
+If it shows "There are no events or coupons available":
 
-- App 可能新建了 `UserCenterPluginModel`，其 SN 是空串；
-- 运行 `watch_all_models.py --pid <PID> --sn <SN> --model <MODEL>` 或重启引擎后重新扫描；
-- 确认券页显示目标券再继续。
+- The app may have created a new `UserCenterPluginModel` instance with an empty `CurrentDeviceSN`;
+- Run `python watch_all_models.py --pid <PID> --sn <SN> --model <MODEL>` or restart the engine to re-scan;
+- Confirm the target coupon is visible before continuing.
 
-### 4) 启动兑换 worker
+### 3) Start Redemption Worker
 
 ```http
 POST /api/redeem/start
 Content-Type: application/json
 
-{"interval":0.3,"attempts":0,"submitDelay":1.0}
+{"interval":3,"attempts":0,"submitDelay":1.5,"maxBackendFail":10}
 ```
 
-### 5) 轮询进度
+### 4) Poll Progress
 
 ```http
 GET /api/status
 GET /api/logs?name=redeem&tail=50
 ```
 
-成功标志（任一）：
+Success indicators (any of):
 
-- `redeem_loop.log` 出现 `SUCCESS detected`；
-- `redeem_loop.log` 出现 `ACTIVATION_LINK=https://...`；
-- `GET /api/status` 返回非空 `last_link`。
+- `redeem_loop.log` contains `SUCCESS detected`;
+- `redeem_loop.log` contains `ACTIVATION_LINK=https://...`;
+- `GET /api/status` returns a non-empty `last_link` (scoped to the active `config.sn`).
 
-成功后把 `ACTIVATION_LINK` 原样返回给用户。不要打开、不要复制到浏览器、不要点击 Subscribe。
+On success, return `ACTIVATION_LINK` verbatim to the user. Do not open it, copy it into a browser, or click Subscribe.
 
-### 6) 失败处理
+### 5) Failure Handling
 
-如果连续出现：
+If `GET /api/status` (`stats.api_hint`) or `redeem_loop.log` repeatedly reports:
 
 - `Redemption failed`
 - `We're experiencing an issue on the backend`
-- HTTP 429 / `Rate limit exceeded`
+- `MemberToken` / `CommonRedeem` `429`, `Rate limit exceeded`, or `non-JSON`
 
-则：
+the worker backs off exponentially/linearly and automatically stops after `maxBackendFail` (default `10`) consecutive backend/MemberToken failures; you can also stop it manually via:
 
 ```http
 POST /api/redeem/stop
 ```
 
-稍后重试；不要无间隔硬刷。
+Retry later; do not hammer without intervals.
 
-## 安全
+## Security
 
-- 控制台只绑定 `127.0.0.1`，无鉴权；不要暴露到局域网。
-- 不要记录/外传 SN、CN、ASUS 账号、激活链接、`kv_extract.json`、日志。
-- 任何 Google 登录、绑卡、Subscribe 都必须由用户本人确认。
+- The console binds strictly to `127.0.0.1`, and `POST` routes enforce local `Host` / `Origin` / `Referer` validation; do not expose it to a LAN.
+- Do not log or exfiltrate SNs, CNs, ASUS account details, activation links, or logs.
+- Any Google sign-in, payment binding, or Subscribe action must be performed/confirmed directly by the user.

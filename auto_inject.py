@@ -63,7 +63,9 @@ def setup_logging(path):
     fmt = logging.Formatter('%(asctime)s %(levelname)s %(message)s', '%H:%M:%S')
     sh = logging.StreamHandler(sys.stdout); sh.setFormatter(fmt); log.addHandler(sh)
     if path:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        log_dir = os.path.dirname(os.path.abspath(path))
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         fh = logging.FileHandler(path, encoding='utf-8'); fh.setFormatter(fmt); log.addHandler(fh)
 
 def find_pids(exe='AsusMyASUS.exe'):
@@ -225,12 +227,13 @@ class MemProcess:
 
     def create_remote_string(self, text, mt):
         """Create a valid out-of-GC-heap System.String in the target process."""
-        alloc = self.alloc(0x100)
+        raw = text.encode('utf-16le')
+        size = max(0x100, ((0x1C + len(raw) + 2 + 15) // 16) * 16)
+        alloc = self.alloc(size)
         obj = alloc + 0x10
-        buf = bytearray(0x100)
+        buf = bytearray(size)
         struct.pack_into('<Q', buf, 0x10, mt)
         struct.pack_into('<i', buf, 0x18, len(text))
-        raw = text.encode('utf-16le')
         buf[0x1C:0x1C + len(raw)] = raw
         buf[0x1C + len(raw):0x1C + len(raw) + 2] = b'\0\0'
         if not self.write(alloc, bytes(buf)):
@@ -283,91 +286,97 @@ def run_for_pid(pid, args, deadline):
     except Exception as e:
         log.warning('attach failed: %s', e)
         return
-    model = args.model or detect_model()
-    extra_models = [x.strip() for x in (args.discover_models or '').split(',') if x.strip()]
-    models = [args.model_override, model] + extra_models
-    models = [m for m in models if m]
-    models = list(dict.fromkeys(models))
-    log.info('model for discovery: %r (override=%r)', model, args.model_override)
-    mt = None
-    fields = []
-    # Wait for the app to create UserCenterPluginModel (member center data load)
-    for attempt in range(1, 121):
-        if deadline and time.time() > deadline:
-            mp.close(); return
-        for m in models:
-            fields, mt = find_model_fields(mp, m, mt, None)
+    try:
+        model = args.model or detect_model()
+        extra_models = [x.strip() for x in (args.discover_models or '').split(',') if x.strip()]
+        models = [args.model_override, model] + extra_models
+        models = [m for m in models if m]
+        models = list(dict.fromkeys(models))
+        log.info('model for discovery: %r (override=%r)', model, args.model_override)
+        mt = None
+        fields = []
+        # Wait for the app to create UserCenterPluginModel (member center data load)
+        for attempt in range(1, 121):
+            if deadline and time.time() > deadline:
+                return
+            for m in models:
+                fields, mt = find_model_fields(mp, m, mt, None)
+                if fields:
+                    break
             if fields:
                 break
-        if fields:
-            break
-        if attempt % 3 == 0:
-            log.info('waiting for model instance (attempt %d) ...', attempt)
-        time.sleep(2)
-    if not fields:
-        log.warning('model instance not found; will retry after process restart')
-        mp.close()
-        return
-    log.info('found %d candidate SN field(s): %s', len(fields), ', '.join('%#x' % f for f in fields))
-    # Prefer a real managed SN string if present, else build an unmanaged one.
-    sn_objs, _ = mp.find_string_objects(args.sn)
-    if sn_objs:
-        sn_obj = sn_objs[0]
-        log.info('using existing managed string object %#x', sn_obj)
-    else:
-        sn_obj = mp.create_remote_string(args.sn, mt)
-        log.info('created unmanaged string object %#x (mt=%#x)', sn_obj, mt)
-    model_obj = None
-    if args.model_override:
-        model_obj = mp.create_remote_string(args.model_override, mt)
-        log.info('created unmanaged model string %#x (%r)', model_obj, args.model_override)
-    for f in fields:
-        ok = mp.write(f, struct.pack('<Q', sn_obj))
-        if model_obj:
-            mp.write(f + 16, struct.pack('<Q', model_obj))
-        log.info('write %#x <- %#x ok=%s readback=%r model=%r', f, sn_obj, ok,
-                 mp.str_at(mp.q(f) or 0, mt), mp.str_at(mp.q(f + 16) or 0, mt))
-    # watcher
-    last_good = sn_obj
-    consecutive_fail = 0
-    while True:
-        if deadline and time.time() > deadline:
-            log.info('duration elapsed; stopping watcher for pid %d', pid)
-            mp.close(); return
-        alive = True
-        for f in list(fields):
-            cur = mp.q(f)
-            if cur is None:
-                log.warning('field %#x unreadable (process exited or GC moved object)', f)
-                fields.remove(f)
-                continue
-            s = mp.str_at(cur, mt)
-            if s == args.sn:
-                last_good = cur
-                continue
-            if mp.str_at(last_good, mt) != args.sn:
-                try:
-                    last_good = mp.create_remote_string(args.sn, mt)
-                    log.info('recreated unmanaged SN string %#x', last_good)
-                except Exception as e:
-                    log.warning('create string failed: %s', e)
+            if attempt % 3 == 0:
+                log.info('waiting for model instance (attempt %d) ...', attempt)
+            time.sleep(2)
+        if not fields:
+            log.warning('model instance not found; will retry after process restart')
+            return
+        log.info('found %d candidate SN field(s): %s', len(fields), ', '.join('%#x' % f for f in fields))
+        # Prefer a real managed SN string if present, else build an unmanaged one.
+        sn_objs, _ = mp.find_string_objects(args.sn)
+        if sn_objs:
+            sn_obj = sn_objs[0]
+            log.info('using existing managed string object %#x', sn_obj)
+        else:
+            sn_obj = mp.create_remote_string(args.sn, mt)
+            log.info('created unmanaged string object %#x (mt=%#x)', sn_obj, mt)
+        model_obj = None
+        if args.model_override:
+            mod_objs, _ = mp.find_string_objects(args.model_override)
+            if mod_objs:
+                model_obj = mod_objs[0]
+                log.info('using existing managed model string %#x (%r)', model_obj, args.model_override)
+            else:
+                model_obj = mp.create_remote_string(args.model_override, mt)
+                log.info('created unmanaged model string %#x (%r)', model_obj, args.model_override)
+        for f in fields:
+            ok = mp.write(f, struct.pack('<Q', sn_obj))
+            if model_obj:
+                mp.write(f + 16, struct.pack('<Q', model_obj))
+            log.info('write %#x <- %#x ok=%s readback=%r model=%r', f, sn_obj, ok,
+                     mp.str_at(mp.q(f) or 0, mt), mp.str_at(mp.q(f + 16) or 0, mt))
+        # watcher
+        last_good = sn_obj
+        while True:
+            if deadline and time.time() > deadline:
+                log.info('duration elapsed; stopping watcher for pid %d', pid)
+                return
+            for f in list(fields):
+                cur = mp.q(f)
+                if cur is None:
+                    log.warning('field %#x unreadable (process exited or GC moved object)', f)
                     fields.remove(f)
                     continue
-            ok = mp.write(f, struct.pack('<Q', last_good))
-            log.info('rewrite %#x (was %r) ok=%s', f, s, ok)
-        if args.model_override and model_obj:
-            for f in list(fields):
-                mf = f + 16
-                curm = mp.q(mf)
-                if curm is None:
+                s = mp.str_at(cur, mt)
+                if s == args.sn:
+                    last_good = cur
                     continue
-                if mp.str_at(curm, mt) != args.model_override:
-                    mp.write(mf, struct.pack('<Q', model_obj))
-                    log.info('rewrite model %#x (was %r)', mf, mp.str_at(curm, mt))
-        if not fields:
-            log.info('no fields left; returning to reconnect loop')
-            mp.close(); return
-        time.sleep(args.interval)
+                if mp.str_at(last_good, mt) != args.sn:
+                    try:
+                        last_good = mp.create_remote_string(args.sn, mt)
+                        log.info('recreated unmanaged SN string %#x', last_good)
+                    except Exception as e:
+                        log.warning('create string failed: %s', e)
+                        fields.remove(f)
+                        continue
+                ok = mp.write(f, struct.pack('<Q', last_good))
+                log.info('rewrite %#x (was %r) ok=%s', f, s, ok)
+            if args.model_override and model_obj:
+                for f in list(fields):
+                    mf = f + 16
+                    curm = mp.q(mf)
+                    if curm is None:
+                        continue
+                    curm_str = mp.str_at(curm, mt)
+                    if curm_str != args.model_override:
+                        okm = mp.write(mf, struct.pack('<Q', model_obj))
+                        log.info('rewrite model %#x (was %r) ok=%s', mf, curm_str, okm)
+            if not fields:
+                log.info('no fields left; returning to reconnect loop')
+                return
+            time.sleep(args.interval)
+    finally:
+        mp.close()
 
 def main():
     ap = argparse.ArgumentParser()

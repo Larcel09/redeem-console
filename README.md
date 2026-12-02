@@ -1,99 +1,99 @@
 # Redeem Console
 
-> **版本与历史重置通知（面向用户与 AI Agent）**
-> - **当前稳定版本**：`v1.0.1`（`main` 分支）
-> - **v1.0.1 变更**：ASUS `ActivityList` 查询接口已关闭，移除 Probe / 券类型查询；注入与 UI 兑换功能保持不变。
-> - **历史强覆盖时间**：`2026-12-01 03:10 (UTC+8)`（`2026-12-01T03:10:00+08:00`）
-> - **强制同步规则**：本仓库在 `2026-12-01 03:10 (UTC+8)` 对提交历史执行了一次压缩强推覆盖。**若本地上次克隆/拉取时间早于该时间点，即使版本号相同，也请重新克隆或执行以下命令强制同步**（未入库的 `kv_extract.json`、`daemon_config.json` 会保留）：
+> **Version & History Reset Notice (for Users and AI Agents)**
+> - **Current stable version**: `v1.0.1` (`main` branch)
+> - **v1.0.1 changes**: The ASUS `ActivityList` query endpoint has been closed, so the Probe / coupon-type query feature was removed; memory injection and UI redemption remain unchanged.
+> - **History force-push timestamp**: `2026-12-01 03:10 (UTC+8)` (`2026-12-01T03:10:00+08:00`)
+> - **Mandatory sync rule**: This repository underwent a squashed force-push on `2026-12-01 03:10 (UTC+8)`. **If your local clone/pull predates that timestamp, even with the same version tag, re-clone or run the following commands to force-sync** (untracked `kv_extract.json` and `daemon_config.json` will be preserved):
 >
 > ```powershell
 > git fetch origin --tags
 > git reset --hard origin/main
 > ```
 
-本地 Windows 控制台：切换注入的 SN/机型、执行兑换 worker，并在成功后抓取 Google 激活链接。
+Local Windows console for switching injected SN/model targets, running the UI redemption worker, and capturing the Google activation link upon success.
 
-> **仅供本地研究/学习。** SN 伪装、优惠券自动化可能违反 ASUS/Google 条款及当地法律。
-> 请只在**你本人拥有**的设备上、遵守相关条款的前提下使用；不要公开或分享 SN、CN、账号、激活链接、日志或密钥。
-> 本项目与 ASUS/Google 无任何关联。
+> **For local research and educational purposes only.** SN spoofing and coupon automation may violate ASUS/Google Terms of Service and local laws.
+> Use only on **devices you personally own** and in compliance with applicable terms; do not publish or share SNs, CNs, accounts, activation links, logs, or extracted secrets.
+> This project is not affiliated with ASUS or Google.
 
-## 用途
+## Purpose
 
-本项目用于在**你本人拥有的设备**上，使用该设备的 `SN / 型号 / CN` 走官方兑换流程并抓取激活链接；不会自动激活订阅。`v1.0.1` 起不再包含券类型查询。
+This project is intended to run the official redemption flow on **devices you personally own** using that device's `SN / Model / CN` and capture the activation link; it does not automatically activate subscriptions. Starting in `v1.0.1`, coupon-type probing is no longer included.
 
-请勿用于冒用他人设备、批量刷券、绕过服务条款或任何违法用途。
+Do not use this project to impersonate other people's devices, bulk-farm coupons, bypass terms of service, or for any unlawful purpose.
 
-## 组成
+## Components
 
-| 文件 | 作用 |
+| File | Purpose |
 |---|---|
-| `myasus_dashboard.py` | 本地控制台（`127.0.0.1:8765`）：MyASUS/守护/引擎/注入就绪指示灯、切号、开始/暂停兑换、实时日志、最近链接 |
-| `myasus_daemon.py` | 注入守护器：单实例、开机自启、监控/重启注入引擎 |
-| `auto_inject.py` | 注入引擎：定位 `UserCenterPluginModel`，写入 `CurrentDeviceSN/Model` |
-| `redeem_loop.ps1` | UI 自动化 worker：按券名匹配 Gemini / Google AI Pro / Plus（跳过 WEP 促销券）、填 CN、提交；支持连续缺失自动停、失败自适应退避与 `MemberToken` 异常提示；成功后抓剪贴板、保存链接、停止 |
-| `watch_all_models.py` | 可选多实例看守器：App 新建 `UserCenterPluginModel` 时保持所有实例 |
+| `myasus_dashboard.py` | Local web console (`127.0.0.1:8765`): MyASUS / daemon / engine / inject readiness indicators, target switching, start/stop redeem, live logs, and latest link |
+| `myasus_daemon.py` | Inject supervisor daemon: single-instance mutex, Windows startup install, monitors and restarts the inject engine |
+| `auto_inject.py` | Inject engine: locates `UserCenterPluginModel` in memory and patches `CurrentDeviceSN`/`CurrentDeviceModel` |
+| `redeem_loop.ps1` | UI automation worker: matches Gemini / Google AI Pro / Plus coupons (skipping WEP promotional cards), enters CN, and submits; supports auto-stop on missing target or consecutive backend errors, adaptive backoff, and `MemberToken` rate-limit diagnostics; captures clipboard, saves link, and stops on success |
+| `watch_all_models.py` | Optional multi-instance watcher: keeps all `UserCenterPluginModel` instances patched if the app creates a new instance |
 
-## 分支说明
+## Branches
 
-- **`main`（当前稳定主线）**：以 `v1.0.1` 为稳定基线的 UI 自动化控制台，后续按版本迭代维护。
-- **`feat/direct-common-redeem`（独立实验分支）**：无头直连 API（`CommonRedeem`）内测方向，不抢占键鼠；仅存放直连 API 专属实验代码，基于 `main` 同步维护。
+- **`main` (current stable line)**: UI-automation console based on `v1.0.1`.
+- **`feat/direct-common-redeem` (experimental branch)**: Headless direct API (`CommonRedeem`) test branch that does not drive keyboard/mouse; contains direct API experimental code maintained alongside `main`.
 
-## 环境
+## Environment
 
-- Windows 10/11，MyASUS 4.0.82.0（其他版本的内存布局/控件 ID 可能变化）。
-- Python 3.11、Windows PowerShell。
-- 必须与 MyASUS 同一登录会话运行；不是 Windows 服务。
-- 控制台只绑定 `127.0.0.1`，不要暴露到局域网/公网。
+- Windows 10/11, MyASUS 4.0.82.0 (memory layout or UI control IDs may change in other versions).
+- Python 3.11+, Windows PowerShell.
+- Must run inside the same interactive login session as MyASUS (not as a Windows service).
+- The console binds strictly to `127.0.0.1` with Origin checks on `POST` routes; do not expose it to a LAN or public network.
 
-## 安装
+## Setup
 
 ```powershell
-# 可选：安装开机自启并启动注入守护器
+# Optional: install startup entry and start the inject daemon
 python myasus_daemon.py install
 
-# 启动控制台
+# Start the local web console
 python myasus_dashboard.py --port 8765
 ```
 
-打开 `http://127.0.0.1:8765`。
+Open `http://127.0.0.1:8765`.
 
-## 工作流
+## Workflow
 
-1. **启动守护并切换目标**：输入 `SN + 型号 + CN`，点“切换目标”，确认守护器与注入引擎运行中。
-2. **等待「注入状态」变绿**：打开 MyASUS 后先停在首页，等控制台顶部「注入状态」显示绿色 `已就绪 (HH:MM:SS)`。
-3. **确认券页**：进入 MyASUS 会员中心 → Member exclusive coupons，确认显示目标券（worker 会自动跳过 `ASUS Premium Care / WEP` 促销券，只选中 Gemini / Google AI 卡片）。
-4. **开始兑换**：默认 `间隔 3s`（上限 `60s`）、`提交前停留 1.5s`，点“开始兑换”。
-   - 目标券连续缺失达到阈值（默认 20 次）会自动停止，不再空转；
-   - 连续失败时自动退避（默认最高 `15s`），并自动读取近期 `AsusApi_*.log` 在日志里给出 `MemberToken` / 后端限流提示；退避期间点“暂停兑换”可在 200ms 内响应停止。
-5. **等待成功**：worker 检测到 `Redemption successful` 会自动停止，并：
-   - 在 `redeem_loop.log` 写 `ACTIVATION_LINK=...`；
-   - 保存 `activation_link_<SN>.txt`；
-   - 页面“最近激活链接”显示并可复制。
-6. **不要自动激活**：链接只做捕获；Google 登录、绑卡、Subscribe 由用户手动完成。
+1. **Start daemon and switch target**: Enter `SN + Model + CN` and click **Switch Target**, then verify the daemon and inject engine are running.
+2. **Wait for "Inject Status" to turn green**: Open MyASUS and stay on the home screen until **Inject Status** at the top shows green `Ready (HH:MM:SS)`.
+3. **Verify the coupons page**: Navigate to MyASUS User Center → Member exclusive coupons and confirm the target coupon appears (the worker automatically skips `ASUS Premium Care / WEP` promo cards and selects only Gemini / Google AI cards).
+4. **Start redeeming**: With defaults `Interval 3s` (max `60s`) and `Submit delay 1.5s`, click **Start Redeem**.
+   - If the target coupon is missing consecutively past the threshold (default `20`), the worker stops automatically;
+   - On consecutive failures it backs off automatically (default max `15s`), reads recent `AsusApi_*.log` files to surface `MemberToken` / backend rate-limit hints, and stops automatically after `maxBackendFail` (default `10`) consecutive backend/MemberToken errors; clicking **Stop Redeem** during backoff stops within ~200ms.
+5. **Wait for success**: Once `Redemption successful` is detected, the worker stops automatically and:
+   - Writes `ACTIVATION_LINK=...` to `redeem_loop.log`;
+   - Saves `activation_link_<SN>.txt`;
+   - Displays the link under **Latest activation link** with a Copy button.
+6. **Do not auto-activate**: The link is captured only; Google sign-in, payment setup, and subscription activation must be completed manually by the user.
 
 ## API
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/status` | 守护器/引擎/App/注入就绪状态/worker/配置/统计/最近链接 |
-| GET | `/api/logs?name=redeem&tail=100` | 日志（`redeem` / `daemon` / `dashboard` / `inject`） |
-| POST | `/api/switch` | `{sn, model, cn}` → 切注入目标 |
-| POST | `/api/redeem/start` | `{interval, attempts, submitDelay}` → 启动 worker |
-| POST | `/api/redeem/stop` | 暂停 worker |
-| POST | `/api/daemon/start` / `/api/daemon/stop` | 启停守护器 |
-| POST | `/api/logs/clear` | 清空 `redeem_loop.log` |
+| GET | `/api/status` | Daemon / engine / app / inject readiness / worker / config / stats / latest link |
+| GET | `/api/logs?name=redeem&tail=100` | Tail logs (`redeem` / `daemon` / `dashboard` / `inject`) |
+| POST | `/api/switch` | `{sn, model, cn}` → switch injection target |
+| POST | `/api/redeem/start` | `{interval, attempts, submitDelay, maxBackendFail}` → start worker |
+| POST | `/api/redeem/stop` | Stop worker |
+| POST | `/api/daemon/start` / `/api/daemon/stop` | Start or stop daemon |
+| POST | `/api/logs/clear` | Clear `redeem_loop.log` |
 
-## 不包含的内容
+## Excluded Files
 
-- `daemon_config.json`、日志、`activation_link_*.txt`、`appsettings*`、`member_token*`、个人设备表/SN/CN/链接。`kv_extract.json` 仅用于实验分支的直连 API，主线 `v1.0.1` 不再包含。
+- `daemon_config.json`, logs, `*.pid`, `*.stop`, `activation_link_*.txt`, `appsettings*`, `member_token*`, and personal device lists/SNs/CNs/links. `kv_extract.json` is only used by the experimental direct-API branch and is no longer part of `main` (`v1.0.1`).
 
-## 已知限制
+## Known Limitations
 
-- MyASUS 可能在进入 User Center 时新建 `UserCenterPluginModel`（`CurrentDeviceSN` 为空）；注入引擎只盯一个实例时券页可能显示 “no events”。可运行 `watch_all_models.py` 或重启引擎后重新扫描。
-- UI 自动化依赖控件名称/AutomationId；MyASUS 更新后可能失效。
-- `Member/Token` 可能按账号/接口限流（429）；不要无间隔硬刷，必要时暂停后重试。
-- ASUS `ActivityList` 查询接口已关闭；`v1.0.1` 起主线不再提供券类型查询，仅保留注入与 UI 兑换。实验分支的直连 API 仍需自行评估 `MemberToken` 限流。
+- MyASUS may instantiate a new `UserCenterPluginModel` (with an empty `CurrentDeviceSN`) when entering User Center, causing the coupon page to show "no events" if only one instance was patched. Run `watch_all_models.py` or restart the engine to re-scan.
+- UI automation relies on control names and AutomationIds, which may break after MyASUS updates.
+- `Member/Token` may enforce per-account or per-endpoint rate limits (HTTP 429); avoid zero-delay hammering and pause before retrying.
+- The ASUS `ActivityList` query endpoint is closed; `v1.0.1` removes coupon probing from `main`, keeping only injection and UI redemption. The experimental direct-API branch remains subject to `MemberToken` rate limits.
 
-## 友链
+## Links
 
-- [LINUX DO](https://linux.do/)：开放的开发者社区，本项目在此发布与交流。
+- [LINUX DO](https://linux.do/): Developer community where this project was shared and discussed.

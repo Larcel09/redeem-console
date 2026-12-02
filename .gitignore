@@ -3,6 +3,8 @@ __pycache__/
 daemon_config.json
 *.log
 *.log.old
+*.pid
+*.stop
 activation_link_*.txt
 redeem_link.private.txt
 appsettings*

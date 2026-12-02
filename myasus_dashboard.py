@@ -130,34 +130,54 @@ def read_pid(path):
 
 def read_text(path):
     try:
-        return open(path, "r", encoding="utf-8", errors="replace").read()
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
     except Exception:
         return ""
+
+
+def read_tail_lines(path, max_lines=400, max_bytes=262144):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            data = f.read()
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        return lines[-max_lines:] if max_lines else lines
+    except Exception:
+        return []
 
 
 def load_cfg():
     cfg = {"sn": "", "model": "", "cn": ""}
     try:
         if os.path.exists(CONFIG):
-            cfg.update(json.load(open(CONFIG, "r", encoding="utf-8")))
+            with open(CONFIG, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
     except Exception:
         pass
     return cfg
 
 
-def session_stats():
-    text = read_text(REDEEM_LOG)
-    lines = text.splitlines()
+def session_stats(redeem_lines=None):
+    lines = redeem_lines if redeem_lines is not None else read_tail_lines(REDEEM_LOG, max_lines=600)
     start = -1
     for i, line in enumerate(lines):
         if "=== redeem loop start" in line:
             start = i
     session = lines[start:] if start >= 0 else lines[-400:]
     body = "\n".join(session)
-    attempts = len(set(re.findall(r"attempt (\d+): click Redeem NOW", body)))
+    attempts = len(set(re.findall(r"attempt (\d+): click Redeem", body)))
     if attempts == 0:
         attempts = len(set(re.findall(r"attempt (\d+):", body)))
-    failures = len(re.findall(r": failed:", body))
+    failures = len(
+        re.findall(
+            r": (?:failed:|Send failed:|CN readback mismatch|Send button disabled)",
+            body,
+        )
+    )
     success = "SUCCESS detected" in body
     last = ""
     for line in reversed(session):
@@ -171,20 +191,49 @@ def session_stats():
             interval = float(m.group(1))
         except Exception:
             pass
+    hints = re.findall(r"api_hint=(.+)", body)
     return {
         "attempts": attempts,
         "failures": failures,
         "success": success,
         "last": last,
         "interval": interval,
+        "api_hint": hints[-1].strip() if hints else "",
     }
 
 
-def last_activation_link():
-    text = read_text(REDEEM_LOG)
-    links = re.findall(r"ACTIVATION_LINK=(\S+)", text)
-    if links:
-        return links[-1]
+def last_activation_link(cfg=None, redeem_lines=None):
+    target_sn = ((cfg or {}).get("sn") or "").strip()
+    if target_sn:
+        safe_sn = re.sub(r"[^A-Za-z0-9_-]", "_", target_sn) or "unknown"
+        sn_file = os.path.join(BASE, "activation_link_%s.txt" % safe_sn)
+        if os.path.exists(sn_file):
+            val = read_text(sn_file).strip()
+            if val:
+                return val
+
+    lines = redeem_lines if redeem_lines is not None else read_tail_lines(REDEEM_LOG, max_lines=1000)
+    cur_sn = ""
+    matched_links = []
+    any_links = []
+    for line in lines:
+        ms = re.search(r"=== redeem loop start .*?\bsn=([^\s]*)", line)
+        if ms:
+            cur_sn = ms.group(1).strip()
+            continue
+        ml = re.search(r"ACTIVATION_LINK=(\S+)", line)
+        if ml:
+            link = ml.group(1)
+            any_links.append(link)
+            if not target_sn or cur_sn == target_sn:
+                matched_links.append(link)
+
+    if matched_links:
+        return matched_links[-1]
+    if target_sn:
+        return ""
+    if any_links:
+        return any_links[-1]
     try:
         files = sorted(
             glob.glob(os.path.join(BASE, "activation_link_*.txt")),
@@ -207,10 +256,10 @@ def inject_status(app_pids, cfg):
             "sn": "",
             "model": "",
             "time": "",
-            "label": "App未运行",
+            "label": "App not running",
         }
     target_sn = (cfg.get("sn") or "").strip()
-    lines = read_text(INJECT_LOG).splitlines()[-300:]
+    lines = read_tail_lines(INJECT_LOG, max_lines=300, max_bytes=131072)
     cur_pid = None
     per_pid = {}
     re_attach = re.compile(r"^(\d{2}:\d{2}:\d{2})\s+INFO\s+attaching to AsusMyASUS pid=(\d+)")
@@ -247,7 +296,7 @@ def inject_status(app_pids, cfg):
                     "sn": last_write["sn"],
                     "model": last_write["model"],
                     "time": last_write["time"],
-                    "label": "已就绪 (%s)" % last_write["time"],
+                    "label": "Ready (%s)" % last_write["time"],
                 }
             return {
                 "state": "mismatch",
@@ -256,7 +305,7 @@ def inject_status(app_pids, cfg):
                 "sn": last_write["sn"],
                 "model": last_write["model"],
                 "time": last_write["time"],
-                "label": "SN不一致",
+                "label": "SN mismatch",
             }
     return {
         "state": "waiting",
@@ -265,21 +314,40 @@ def inject_status(app_pids, cfg):
         "sn": "",
         "model": "",
         "time": "",
-        "label": "等待注入...",
+        "label": "Waiting to inject...",
     }
+
+
+def _engine_pid():
+    lines = read_tail_lines(DAEMON_LOG + ".old", max_lines=200) + read_tail_lines(
+        DAEMON_LOG, max_lines=300
+    )
+    epid = None
+    for line in lines:
+        m = re.search(r"engine started pid=(\d+)", line)
+        if m:
+            epid = int(m.group(1))
+        elif "daemon stopped" in line:
+            epid = None
+    return epid
 
 
 def status():
     cfg = load_cfg()
     dpid = read_pid(DAEMON_PID)
     drun = bool(dpid and pid_alive(dpid))
-    epid = None
-    for m in re.finditer(r"engine started pid=(\d+)", read_text(DAEMON_LOG)):
-        epid = int(m.group(1))
+    epid = _engine_pid()
     erun = bool(epid and pid_alive(epid))
     wpid = read_pid(REDEEM_PID)
     wrun = bool(wpid and pid_alive(wpid))
+    if wpid and not wrun:
+        try:
+            os.remove(REDEEM_PID)
+        except Exception:
+            pass
+        wpid = None
     app_pids = find_pids("AsusMyASUS.exe")
+    redeem_lines = read_tail_lines(REDEEM_LOG, max_lines=1000)
     return {
         "daemon": {"pid": dpid, "running": drun},
         "engine": {"pid": epid, "running": erun},
@@ -291,23 +359,24 @@ def status():
             "cn": cfg.get("cn", ""),
         },
         "worker": {"pid": wpid, "running": wrun},
-        "stats": session_stats(),
-        "last_link": last_activation_link(),
+        "stats": session_stats(redeem_lines),
+        "last_link": last_activation_link(cfg, redeem_lines),
     }
 
 
-def start_worker(interval=3.0, attempts=0, submit_delay=1.5):
+def start_worker(interval=3.0, attempts=0, submit_delay=1.5, max_backend_fail=None):
     cfg = load_cfg()
     sn, model, cn = cfg.get("sn", ""), cfg.get("model", ""), cfg.get("cn", "")
     if not sn or not cn:
-        return {"ok": False, "error": "daemon_config.json 里没有 SN 或 CN"}
+        return {"ok": False, "error": "SN or CN is missing in daemon_config.json"}
     wpid = read_pid(REDEEM_PID)
     if wpid and pid_alive(wpid):
         return {"ok": False, "error": "worker already running pid=%s" % wpid}
-    try:
-        os.remove(REDEEM_STOP)
-    except Exception:
-        pass
+    for stale in (REDEEM_PID, REDEEM_STOP):
+        try:
+            os.remove(stale)
+        except Exception:
+            pass
     try:
         interval = max(0.1, min(60.0, float(interval)))
     except Exception:
@@ -340,6 +409,11 @@ def start_worker(interval=3.0, attempts=0, submit_delay=1.5):
         "-submitDelay",
         str(submit_delay),
     ]
+    if max_backend_fail is not None:
+        try:
+            cmd += ["-maxBackendFail", str(max(0, int(max_backend_fail)))]
+        except Exception:
+            pass
     p = subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
@@ -388,7 +462,7 @@ def stop_worker():
 
 def switch(sn, model, cn):
     if not sn or not model or not cn:
-        return {"ok": False, "error": "SN / MODEL / CN 不能为空"}
+        return {"ok": False, "error": "SN / MODEL / CN cannot be empty"}
     stop_worker()
     cmd = [
         sys.executable,
@@ -405,6 +479,8 @@ def switch(sn, model, cn):
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=CREATE_NO_WINDOW,
         timeout=30,
     )
@@ -432,6 +508,8 @@ def daemon_stop():
         [sys.executable, DAEMON_SCRIPT, "stop"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=CREATE_NO_WINDOW,
         timeout=30,
     )
@@ -450,7 +528,7 @@ def clear_log():
 
 
 HTML = r'''<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -487,19 +565,19 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <body>
 <div class="wrap">
   <h1>Redeem Console</h1>
-  <div class="sub">仅本机 <span class="mono">127.0.0.1</span> · 注入守护 + 连续兑换 worker</div>
+  <div class="sub">Local only <span class="mono">127.0.0.1</span> - Inject daemon + continuous redeem worker</div>
 
   <div class="grid">
     <div class="card"><div class="k">MyASUS</div><div class="v" id="app">-</div></div>
-    <div class="card"><div class="k">守护器</div><div class="v" id="daemon">-</div></div>
-    <div class="card"><div class="k">注入引擎</div><div class="v" id="engine">-</div></div>
-    <div class="card"><div class="k">注入状态</div><div class="v" id="inject">-</div></div>
-    <div class="card"><div class="k">兑换 Worker</div><div class="v" id="worker">-</div></div>
+    <div class="card"><div class="k">Daemon</div><div class="v" id="daemon">-</div></div>
+    <div class="card"><div class="k">Engine</div><div class="v" id="engine">-</div></div>
+    <div class="card"><div class="k">Inject Status</div><div class="v" id="inject">-</div></div>
+    <div class="card"><div class="k">Redeem Worker</div><div class="v" id="worker">-</div></div>
   </div>
 
   <div class="panel">
     <div class="row">
-      <span>当前目标：</span><span class="mono" id="active">-</span>
+      <span>Active target: </span><span class="mono" id="active">-</span>
     </div>
     <div class="row" style="margin-top:10px">
       <span>Attempts <b id="attempts">0</b></span>
@@ -510,36 +588,36 @@ button:disabled{opacity:.5;cursor:not-allowed}
       <span class="mono" id="last">-</span>
     </div>
     <div class="row" style="margin-top:8px">
-      <span>最近激活链接：</span><span class="mono" id="lastLink" style="word-break:break-all">暂无</span>
-      <button onclick="copyLink()">复制</button>
+      <span>Latest activation link: </span><span class="mono" id="lastLink" style="word-break:break-all">None</span>
+      <button onclick="copyLink()">Copy</button>
     </div>
   </div>
 
   <div class="split">
     <div class="panel">
       <div class="row">
-        <label>间隔(秒)</label><input id="intv" type="number" min="0.1" max="60" step="0.1" value="3" style="width:90px">
-        <label>次数(0=无限)</label><input id="attemptsInput" type="number" min="0" max="100000" step="1" value="0" style="width:100px">
-        <label>提交前停留(秒)</label><input id="submitDelay" type="number" min="0.1" max="5" step="0.1" value="1.5" style="width:100px">
-        <button class="primary" onclick="startRedeem()">开始兑换</button>
-        <button class="danger" onclick="stopRedeem()">暂停兑换</button>
-        <button onclick="clearLog()">清空日志</button>
+        <label>Interval (s)</label><input id="intv" type="number" min="0.1" max="60" step="0.1" value="3" style="width:90px">
+        <label>Attempts (0=unlimited)</label><input id="attemptsInput" type="number" min="0" max="100000" step="1" value="0" style="width:100px">
+        <label>Submit delay (s)</label><input id="submitDelay" type="number" min="0.1" max="5" step="0.1" value="1.5" style="width:100px">
+        <button class="primary" onclick="startRedeem()">Start Redeem</button>
+        <button class="danger" onclick="stopRedeem()">Stop Redeem</button>
+        <button onclick="clearLog()">Clear Log</button>
       </div>
-      <div class="hint">建议先等上方「注入状态」变绿再进券页开始兑换；连续遇到后端/MemberToken 异常时 worker 会自动退避。</div>
+      <div class="hint">Wait until "Inject Status" above turns green before opening the coupons page; the worker backs off automatically on repeated backend/MemberToken errors.</div>
       <div class="row" style="margin-top:14px">
         <label>SN</label><input id="sn" placeholder="SN" style="width:190px">
-        <label>型号</label><input id="model" placeholder="MODEL" style="width:120px">
+        <label>Model</label><input id="model" placeholder="MODEL" style="width:120px">
         <label>CN</label><input id="cn" placeholder="CN" style="width:80px">
-        <button onclick="doSwitch()">切换目标</button>
+        <button onclick="doSwitch()">Switch Target</button>
       </div>
       <div class="row" style="margin-top:10px">
-        <button onclick="post('/api/daemon/start',{})">启动守护</button>
-        <button onclick="post('/api/daemon/stop',{})">停止守护</button>
+        <button onclick="post('/api/daemon/start',{})">Start Daemon</button>
+        <button onclick="post('/api/daemon/stop',{})">Stop Daemon</button>
       </div>
-      <div class="hint">切换目标会先暂停 worker；守护器约 2 秒内重启注入引擎。</div>
+      <div class="hint">Switching target stops the worker first; the daemon restarts the inject engine within ~2s.</div>
     </div>
     <div class="panel">
-      <div class="row"><b>实时日志</b><span class="hint" id="logHint"></span></div>
+      <div class="row"><b>Live Log</b><span class="hint" id="logHint"></span></div>
       <pre id="log" class="mono"></pre>
     </div>
   </div>
@@ -550,22 +628,23 @@ let filled = false;
 async function refresh(){
   try{
     const s = await (await fetch('/api/status', {cache:'no-store'})).json();
-    $('app').textContent = s.app.pids.length ? s.app.pids.join(', ') : '未运行';
-    $('daemon').textContent = s.daemon.running ? s.daemon.pid : '未运行';
+    $('app').textContent = s.app.pids.length ? s.app.pids.join(', ') : 'Not running';
+    $('daemon').textContent = s.daemon.running ? s.daemon.pid : 'Not running';
     $('daemon').className = 'v ' + (s.daemon.running ? 'ok' : 'bad');
-    $('engine').textContent = s.engine.running ? s.engine.pid : '未运行';
+    $('engine').textContent = s.engine.running ? s.engine.pid : 'Not running';
     $('engine').className = 'v ' + (s.engine.running ? 'ok' : 'bad');
     const inj = s.inject || {state:'no_app', label:'-'};
     $('inject').textContent = inj.label || '-';
     $('inject').className = 'v ' + (inj.state === 'ready' ? 'ok' : (inj.state === 'waiting' || inj.state === 'mismatch' ? 'warn' : 'bad'));
-    $('worker').textContent = s.worker.running ? s.worker.pid : '已暂停';
+    $('worker').textContent = s.worker.running ? s.worker.pid : 'Stopped';
     $('worker').className = 'v ' + (s.worker.running ? 'ok' : 'bad');
     $('active').textContent = s.config.sn + ' / ' + s.config.model + ' / ' + s.config.cn;
     $('attempts').textContent = s.stats.attempts;
     $('failures').textContent = s.stats.failures;
     $('interval').textContent = s.stats.interval == null ? '-' : s.stats.interval + 's';
     $('last').textContent = s.stats.last || '-';
-    $('lastLink').textContent = s.last_link || '暂无';
+    $('logHint').textContent = s.stats.api_hint ? (' - ' + s.stats.api_hint) : '';
+    $('lastLink').textContent = s.last_link || 'None';
     if(!filled){
       if(!$('sn').value) $('sn').value = s.config.sn;
       if(!$('model').value) $('model').value = s.config.model;
@@ -578,16 +657,16 @@ async function refresh(){
     pre.textContent = log;
     if(atBottom) pre.scrollTop = pre.scrollHeight;
   }catch(e){
-    $('last').textContent = '连接失败：' + e;
+    $('last').textContent = 'Connection failed: ' + e;
   }
 }
 async function post(path, body){
   try{
     const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})});
     const j = await r.json();
-    if(!j.ok) alert(j.error || j.output || '操作失败');
+    if(!j.ok) alert(j.error || j.output || 'Operation failed');
     refresh();
-  }catch(e){ alert('请求失败：' + e); }
+  }catch(e){ alert('Request failed: ' + e); }
 }
 function startRedeem(){
   const interval = parseFloat($('intv').value) || 3;
@@ -602,14 +681,52 @@ function doSwitch(){
 }
 function copyLink(){
   const t=$('lastLink').textContent;
-  if(!t || t==='暂无'){ alert('还没有激活链接'); return; }
-  navigator.clipboard.writeText(t).then(()=>alert('已复制'),()=>alert('复制失败'));
+  if(!t || t==='None'){ alert('No activation link yet'); return; }
+  navigator.clipboard.writeText(t).then(()=>alert('Copied'),()=>alert('Copy failed'));
 }
-setInterval(refresh, 1000);
-refresh();
+let timer = null;
+async function poll(){
+  await refresh();
+  timer = setTimeout(poll, 1000);
+}
+poll();
 </script>
 </body>
 </html>'''
+
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_local_request(headers):
+    host = (headers.get("Host") or "").strip()
+    if host:
+        try:
+            hn = urlparse("http://" + host).hostname
+        except Exception:
+            return False
+        if hn not in LOCAL_HOSTS:
+            return False
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        try:
+            on = urlparse(origin).hostname
+        except Exception:
+            return False
+        if on not in LOCAL_HOSTS:
+            return False
+        return True
+    referer = (headers.get("Referer") or "").strip()
+    if referer:
+        try:
+            rn = urlparse(referer).hostname
+        except Exception:
+            return False
+        if rn not in LOCAL_HOSTS:
+            return False
+    return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -645,25 +762,40 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 n = 100
             path = {"redeem": REDEEM_LOG, "daemon": DAEMON_LOG, "dashboard": DASH_LOG, "inject": INJECT_LOG}.get(name, REDEEM_LOG)
-            lines = read_text(path).splitlines()[-n:]
+            lines = read_tail_lines(path, max_lines=n, max_bytes=max(65536, n * 512))
             self._send(200, "\n".join(lines), "text/plain; charset=utf-8")
             return
         self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        if not is_local_request(self.headers):
+            self._send(403, {"ok": False, "error": "forbidden origin"})
+            return
         u = urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length", "0"))
+        except Exception:
+            self._send(400, {"ok": False, "error": "invalid content-length"})
+            return
+        if length < 0 or length > 65536:
+            self._send(400, {"ok": False, "error": "invalid content-length"})
+            return
+        try:
             raw = self.rfile.read(length) if length else b"{}"
             data = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
-            data = {}
+            self._send(400, {"ok": False, "error": "invalid json"})
+            return
+        if not isinstance(data, dict):
+            self._send(400, {"ok": False, "error": "json body must be object"})
+            return
         try:
             if u.path == "/api/redeem/start":
                 res = start_worker(
                     data.get("interval", 3.0),
                     data.get("attempts", 0),
                     data.get("submitDelay", 1.5),
+                    data.get("maxBackendFail"),
                 )
             elif u.path == "/api/redeem/stop":
                 res = stop_worker()
@@ -680,7 +812,8 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/logs/clear":
                 res = clear_log()
             else:
-                res = {"ok": False, "error": "not found"}
+                self._send(404, {"ok": False, "error": "not found"})
+                return
         except Exception as e:
             res = {"ok": False, "error": repr(e)}
         self._send(200, res)
