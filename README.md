@@ -41,21 +41,100 @@ Do not use this project to impersonate other people's devices, bulk-farm coupons
 ## Environment
 
 - Windows 10/11, MyASUS 4.0.82.0 (memory layout or UI control IDs may change in other versions).
-- Python 3.11+, Windows PowerShell.
-- Must run inside the same interactive login session as MyASUS (not as a Windows service).
+- MyASUS UI language set to **English** (UI automation matches English labels such as `User Center`, `Member exclusive coupons`, `Redeem`, and `Redemption successful`).
+- Python 3.11+ (uses Python standard library only; no third-party `pip` packages required on `main`) and Windows PowerShell (`powershell.exe`).
+- Must run inside the **same interactive Windows login session and privilege level** as `AsusMyASUS.exe` (not as a Windows service).
 - The console binds strictly to `127.0.0.1` with Origin checks on `POST` routes; do not expose it to a LAN or public network.
 
 ## Setup
 
-```powershell
-# Optional: install startup entry and start the inject daemon
-python myasus_daemon.py install
+### 1. Prerequisites Check & Clone
 
-# Start the local web console
+```powershell
+git clone https://github.com/Larcel09/redeem-console.git
+cd redeem-console
+
+python --version
+powershell -NoProfile -Command "$PSVersionTable.PSVersion"
+```
+
+Make sure **MyASUS** is installed and you are already signed in to your ASUS account inside the app.
+
+### 2. Initialize Target Configuration (`daemon_config.json`)
+
+Running `myasus_daemon.py` creates `daemon_config.json` automatically (gitignored). You can set your initial target from PowerShell before opening the UI, or change it anytime later from the web console:
+
+```powershell
+python myasus_daemon.py switch --sn "<YOUR_SN>" --model "<YOUR_MODEL>" --cn "<YOUR_CN>"
+python myasus_daemon.py config
+```
+
+Configuration fields in `daemon_config.json`:
+
+| Key | Default / Example | Description |
+|---|---|---|
+| `sn` | `""` | Target device Serial Number |
+| `model` | `""` | Target device Model name (patched into `CurrentDeviceModel`) |
+| `cn` | `""` | 4-character Check Number (`CN`) |
+| `discover_models` | `[]` | Optional extra model strings to scan for `UserCenterPluginModel` |
+| `interval` | `0.003` | Patch watch interval in seconds (`3ms`) |
+| `guard` | `false` | If `true`, automatically launches MyASUS when not running |
+| `python` / `pythonw` / `engine` / `log` / `stdout_log` | Auto-detected | Paths to Python executables, `auto_inject.py`, and log files |
+
+### 3. Start the Inject Daemon
+
+Choose **one** of the following options:
+
+- **Option A — Manage from the Web Console or manually**:
+  Start the web console in Step 4 and click **Start Daemon**, or run manually in a separate terminal:
+  ```powershell
+  python myasus_daemon.py start
+  ```
+  Useful daemon management commands:
+  ```powershell
+  python myasus_daemon.py status
+  python myasus_daemon.py stop
+  ```
+
+- **Option B — Auto-start on Windows login (Startup `.vbs`)**:
+  ```powershell
+  python myasus_daemon.py install
+  ```
+  This writes `MyASUS-Inject-Daemon.vbs` into `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\` (using `pythonw.exe` with no console window) and launches the daemon immediately.
+  To disable auto-start and stop the daemon:
+  ```powershell
+  python myasus_daemon.py uninstall
+  ```
+
+### 4. Start the Local Web Console
+
+```powershell
 python myasus_dashboard.py --port 8765
 ```
 
-Open `http://127.0.0.1:8765`.
+Open `http://127.0.0.1:8765` in your browser.
+
+### 5. Optional Standalone CLI Usage
+
+- **Run `redeem_loop.ps1` via daemon CLI**:
+  ```powershell
+  python myasus_daemon.py redeem --cn "<YOUR_CN>" --attempts 30 --background
+  ```
+- **Run `auto_inject.py` directly (without daemon)**:
+  ```powershell
+  python auto_inject.py --sn "<YOUR_SN>" --model-override "<YOUR_MODEL>" --interval 0.003
+  ```
+- **Run `watch_all_models.py` (when MyASUS spawns extra `UserCenterPluginModel` instances)**:
+  Find the `AsusMyASUS.exe` PID in the dashboard's **MyASUS** card (or via `python myasus_daemon.py status`), then run:
+  ```powershell
+  python watch_all_models.py --pid <ASUSMYASUS_PID> --sn "<YOUR_SN>" --model "<YOUR_MODEL>"
+  ```
+
+### Troubleshooting Setup
+
+- **Inject Status stays on `Waiting to inject...`**: Make sure MyASUS is open and logged in, check that **Daemon** and **Engine** show green PIDs, and inspect `auto_inject.log` / `daemon.log`. If MyASUS runs elevated, run Python from an elevated terminal as well.
+- **Coupons page shows "There are no events or coupons available"**: Wait a few seconds after `Inject Status` turns green, click **Switch Target** to restart the engine and re-scan, or run `watch_all_models.py`.
+- **Repeated `MemberToken` / `We're experiencing an issue on the backend` errors**: The worker backs off automatically (up to `15s`) and stops after `maxBackendFail` (default `10`) consecutive backend/rate-limit errors. Pause and retry later rather than hammering the endpoint, and verify your MyASUS login session is active.
 
 ## Workflow
 
