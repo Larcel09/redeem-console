@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,9 +74,14 @@ k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)
 k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
 
 
-def rotate(path, max_bytes=2 * 1024 * 1024):
+_log_lock = threading.Lock()
+LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _rotate_unlocked(path, max_bytes=None):
+    limit = LOG_MAX_BYTES if max_bytes is None else max_bytes
     try:
-        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
+        if os.path.exists(path) and os.path.getsize(path) > limit:
             old = path + ".old"
             if os.path.exists(old):
                 os.remove(old)
@@ -84,13 +90,19 @@ def rotate(path, max_bytes=2 * 1024 * 1024):
         pass
 
 
-def log(msg):
-    try:
-        rotate(DASH_LOG)
-        with open(DASH_LOG, "a", encoding="utf-8") as f:
-            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
-    except Exception:
-        pass
+def rotate(path, max_bytes=2 * 1024 * 1024):
+    with _log_lock:
+        _rotate_unlocked(path, max_bytes=max_bytes)
+
+
+def log(msg, max_bytes=None):
+    with _log_lock:
+        try:
+            _rotate_unlocked(DASH_LOG, max_bytes=max_bytes)
+            with open(DASH_LOG, "a", encoding="utf-8") as f:
+                f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        except Exception:
+            pass
 
 
 def find_pids(exe="AsusMyASUS.exe"):
@@ -123,7 +135,8 @@ def pid_alive(pid):
 
 def read_pid(path):
     try:
-        return int(open(path, "r", encoding="utf-8-sig").read().strip().lstrip("\ufeff"))
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return int(f.read().strip().lstrip("\ufeff"))
     except Exception:
         return None
 
@@ -364,7 +377,7 @@ def status():
     }
 
 
-def start_worker(interval=3.0, attempts=0, submit_delay=1.5, max_backend_fail=None):
+def start_worker(interval=3.0, attempts=0, submit_delay=1.5, max_backend_fail=None, force=False):
     cfg = load_cfg()
     sn, model, cn = cfg.get("sn", ""), cfg.get("model", ""), cfg.get("cn", "")
     if not sn or not cn:
@@ -372,6 +385,25 @@ def start_worker(interval=3.0, attempts=0, submit_delay=1.5, max_backend_fail=No
     wpid = read_pid(REDEEM_PID)
     if wpid and pid_alive(wpid):
         return {"ok": False, "error": "worker already running pid=%s" % wpid}
+    if not force:
+        inj = inject_status(find_pids("AsusMyASUS.exe"), cfg)
+        state = inj.get("state")
+        if state == "no_app":
+            return {"ok": False, "error": "MyASUS is not running", "inject_state": "no_app"}
+        if state == "mismatch":
+            return {
+                "ok": False,
+                "error": "Injected SN does not match active target; wait for engine or switch target",
+                "inject_state": "mismatch",
+                "need_force": True,
+            }
+        if state != "ready":
+            return {
+                "ok": False,
+                "error": "Injection not ready yet; wait for Inject Status = Ready before starting",
+                "inject_state": state or "waiting",
+                "need_force": True,
+            }
     for stale in (REDEEM_PID, REDEEM_STOP):
         try:
             os.remove(stale)
@@ -544,12 +576,12 @@ h1{font-size:20px;margin:0 0 4px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .card .k{color:var(--muted);font-size:12px}
 .card .v{font-size:18px;font-weight:600;margin-top:2px;word-break:break-all}
-.ok{color:var(--good)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+.ok{color:var(--good)} .warn{color:var(--warn)} .bad{color:var(--bad)} .muted{color:var(--muted)}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 label{color:var(--muted);font-size:12px}
-input{background:#0f1420;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;outline:none;min-width:0}
-input:focus{border-color:var(--accent)}
+input,select{background:#0f1420;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;outline:none;min-width:0}
+input:focus,select:focus{border-color:var(--accent)}
 button{background:#1d2a40;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer}
 button:hover{border-color:var(--accent)}
 button.primary{background:#1e5aa8;border-color:#2b6fc4}
@@ -588,6 +620,9 @@ button:disabled{opacity:.5;cursor:not-allowed}
       <span class="mono" id="last">-</span>
     </div>
     <div class="row" style="margin-top:8px">
+      <span>API Hint: </span><span class="mono muted" id="apiHint">None</span>
+    </div>
+    <div class="row" style="margin-top:8px">
       <span>Latest activation link: </span><span class="mono" id="lastLink" style="word-break:break-all">None</span>
       <button onclick="copyLink()">Copy</button>
     </div>
@@ -599,6 +634,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
         <label>Interval (s)</label><input id="intv" type="number" min="0.1" max="60" step="0.1" value="3" style="width:90px">
         <label>Attempts (0=unlimited)</label><input id="attemptsInput" type="number" min="0" max="100000" step="1" value="0" style="width:100px">
         <label>Submit delay (s)</label><input id="submitDelay" type="number" min="0.1" max="5" step="0.1" value="1.5" style="width:100px">
+        <label>Max backend fail</label><input id="maxBackendFail" type="number" min="0" max="1000" step="1" value="10" style="width:80px">
         <button class="primary" onclick="startRedeem()">Start Redeem</button>
         <button class="danger" onclick="stopRedeem()">Stop Redeem</button>
         <button onclick="clearLog()">Clear Log</button>
@@ -617,7 +653,18 @@ button:disabled{opacity:.5;cursor:not-allowed}
       <div class="hint">Switching target stops the worker first; the daemon restarts the inject engine within ~2s.</div>
     </div>
     <div class="panel">
-      <div class="row"><b>Live Log</b><span class="hint" id="logHint"></span></div>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <div><b>Live Log</b><span class="hint" id="logHint"></span></div>
+        <div class="row">
+          <label for="logName">Log</label>
+          <select id="logName" onchange="refresh()">
+            <option value="redeem">redeem</option>
+            <option value="daemon">daemon</option>
+            <option value="inject">inject</option>
+            <option value="dashboard">dashboard</option>
+          </select>
+        </div>
+      </div>
       <pre id="log" class="mono"></pre>
     </div>
   </div>
@@ -643,7 +690,10 @@ async function refresh(){
     $('failures').textContent = s.stats.failures;
     $('interval').textContent = s.stats.interval == null ? '-' : s.stats.interval + 's';
     $('last').textContent = s.stats.last || '-';
-    $('logHint').textContent = s.stats.api_hint ? (' - ' + s.stats.api_hint) : '';
+    const hint = (s.stats && s.stats.api_hint) ? s.stats.api_hint : '';
+    $('apiHint').textContent = hint || 'None';
+    $('apiHint').className = 'mono ' + (hint ? 'warn' : 'muted');
+    $('logHint').textContent = hint ? (' - ' + hint) : '';
     $('lastLink').textContent = s.last_link || 'None';
     if(!filled){
       if(!$('sn').value) $('sn').value = s.config.sn;
@@ -651,7 +701,8 @@ async function refresh(){
       if(!$('cn').value) $('cn').value = s.config.cn;
       filled = true;
     }
-    const log = await (await fetch('/api/logs?name=redeem&tail=120', {cache:'no-store'})).text();
+    const logName = ($('logName') && $('logName').value) || 'redeem';
+    const log = await (await fetch('/api/logs?name=' + encodeURIComponent(logName) + '&tail=120', {cache:'no-store'})).text();
     const pre = $('log');
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
     pre.textContent = log;
@@ -664,15 +715,26 @@ async function post(path, body){
   try{
     const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})});
     const j = await r.json();
-    if(!j.ok) alert(j.error || j.output || 'Operation failed');
+    if(!j.ok){
+      if(path === '/api/redeem/start' && j.need_force && !(body && body.force)){
+        if(confirm((j.error || 'Injection not ready') + '\n\nForce start anyway?')){
+          return post(path, Object.assign({}, body||{}, {force: true}));
+        }
+        return j;
+      }
+      alert(j.error || j.output || 'Operation failed');
+    }
     refresh();
+    return j;
   }catch(e){ alert('Request failed: ' + e); }
 }
-function startRedeem(){
+function startRedeem(force=false){
   const interval = parseFloat($('intv').value) || 3;
-  const attempts = parseInt($('attemptsInput').value) || 0;
+  const attempts = parseInt($('attemptsInput').value, 10) || 0;
   const submitDelay = parseFloat($('submitDelay').value) || 1.5;
-  post('/api/redeem/start', {interval, attempts, submitDelay});
+  const rawMaxFail = parseInt($('maxBackendFail').value, 10);
+  const maxBackendFail = Number.isNaN(rawMaxFail) ? 10 : Math.max(0, rawMaxFail);
+  return post('/api/redeem/start', {interval, attempts, submitDelay, maxBackendFail, force});
 }
 function stopRedeem(){ post('/api/redeem/stop', {}); }
 function clearLog(){ post('/api/logs/clear', {}); }
@@ -698,15 +760,35 @@ poll();
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def is_local_request(headers):
-    host = (headers.get("Host") or "").strip()
-    if host:
+def is_local_host(headers):
+    hosts = (
+        headers.get_all("Host")
+        if hasattr(headers, "get_all")
+        else [headers.get("Host")]
+    )
+    hosts = [(h or "").strip() for h in hosts if (h or "").strip()]
+    if len(hosts) > 1:
+        return False
+    if hosts:
+        host = hosts[0]
+        if any(c in host for c in "/\\?#@ \t\r\n"):
+            return False
+        if host == "::1":
+            return True
         try:
-            hn = urlparse("http://" + host).hostname
+            u = urlparse("http://" + host)
+            hn = u.hostname
+            _ = u.port
         except Exception:
             return False
         if hn not in LOCAL_HOSTS:
             return False
+    return True
+
+
+def is_local_request(headers):
+    if not is_local_host(headers):
+        return False
     origin = (headers.get("Origin") or "").strip()
     if origin:
         if origin.lower() == "null":
@@ -748,6 +830,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if (u.path == "/api" or u.path.startswith("/api/")) and not is_local_host(self.headers):
+            self._send(403, {"ok": False, "error": "forbidden host"})
+            return
         if u.path == "/":
             self._send(200, HTML, "text/html; charset=utf-8")
             return
@@ -796,6 +881,7 @@ class Handler(BaseHTTPRequestHandler):
                     data.get("attempts", 0),
                     data.get("submitDelay", 1.5),
                     data.get("maxBackendFail"),
+                    bool(data.get("force", False)),
                 )
             elif u.path == "/api/redeem/stop":
                 res = stop_worker()
@@ -820,12 +906,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         try:
-            line = "[%s] %s %s" % (time.strftime("%H:%M:%S"), self.address_string(), fmt % args)
-            rotate(DASH_LOG)
-            with open(DASH_LOG, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+            msg = fmt % args if args else fmt
+        except Exception:
+            msg = "%s %r" % (fmt, args)
+        try:
+            if (
+                getattr(self, "command", None) == "GET"
+                and len(args) >= 2
+                and str(args[1]) == "200"
+            ):
+                req_path = urlparse(getattr(self, "path", "") or "").path
+                if req_path in ("/api/status", "/api/logs"):
+                    return
         except Exception:
             pass
+        try:
+            line = "[%s] %s %s" % (time.strftime("%H:%M:%S"), self.address_string(), msg)
+        except Exception:
+            return
+        with _log_lock:
+            try:
+                _rotate_unlocked(DASH_LOG)
+                with open(DASH_LOG, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
 
 
 class Server(ThreadingHTTPServer):
