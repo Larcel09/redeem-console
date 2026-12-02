@@ -7,13 +7,11 @@
     [string]$model = '',
     [string]$couponMatch = 'Gemini|Google[_\s-]*AI[_\s-]*(Pro|Plus)',
     [int]$maxMissingTarget = 20,
-    [double]$maxBackoff = 15.0,
+    [double]$maxBackoff = 30.0,
     [int]$maxBackendFail = 10
 )
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-
-if ([string]::IsNullOrWhiteSpace($cn)) { Write-Error 'cn is required'; exit 1 }
 
 $logPath = Join-Path $PSScriptRoot 'redeem_loop.log'
 $stopFile = Join-Path $PSScriptRoot 'redeem.stop'
@@ -143,24 +141,37 @@ function Classify-AsusApiLines($lines, [datetime]$since) {
     $best = ''
     $bestRank = 0
     foreach ($line in $lines) {
+        if (-not $line) { continue }
         if ($line -match '^\[(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?') {
             try {
-                $ts = [datetime]::ParseExact($Matches[1], 'yyyy/MM/dd HH:mm:ss', $null)
+                $ts = [datetime]::ParseExact($Matches[1], 'yyyy/MM/dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
                 if ($ts -lt $cutoff) { continue }
             } catch {}
         }
         $cand = ''
         $rank = 0
-        if ($line -match 'MemberToken.*(429|Rate limit)') {
-            $cand = 'MemberToken 429 rate-limit'; $rank = 5
-        } elseif ($line -match 'CommonRedeem.*(429|Rate limit)') {
-            $cand = 'CommonRedeem 429 rate-limit'; $rank = 4
-        } elseif ($line -match 'MemberToken\s*:.*(\u672a\u627e\u5230 JSON|JSON not found|GetMemberToken failed|Unknown error|Exception|error|failed)') {
-            $cand = 'MemberToken non-JSON/rate-limit'; $rank = 3
+        if ($line -match 'MemberToken.*(\b429\b|Rate limit)') {
+            $cand = 'MemberToken 429 rate-limit'; $rank = 50
+        } elseif ($line -match 'CommonRedeem.*(\b429\b|Rate limit)') {
+            $cand = 'CommonRedeem 429 rate-limit'; $rank = 40
+        } elseif ($line -match 'MemberToken\s*:.*(0x83750007|Invalid JSON string)') {
+            $cand = 'MemberToken non-JSON/rate-limit (0x83750007)'; $rank = 35
+        } elseif ($line -match 'MemberToken\s*:.*(0x83750009|JSON value not found)') {
+            $cand = 'MemberToken missing JSON field (0x83750009)'; $rank = 34
+        } elseif ($line -match 'MemberToken\s*:.*(An error occurred while sending the request|HttpRequestException|WebException|timed out|timeout|operation was canceled)') {
+            $cand = 'MemberToken backend/network error'; $rank = 32
+        } elseif ($line -match 'MemberToken\s*:.*(\u672a\u627e\u5230 JSON|JSON not found|GetMemberToken failed|Unknown error|Exception|\berror\b|failed)') {
+            $cand = 'MemberToken non-JSON/rate-limit'; $rank = 30
         } elseif ($line -match 'CommonRedeem\s*:.*GetMemberToken failed') {
-            $cand = 'CommonRedeem GetMemberToken failed'; $rank = 2
+            $cand = 'CommonRedeem GetMemberToken failed'; $rank = 20
+        } elseif ($line -match 'CommonRedeem\s*:.*(0x83750007|Invalid JSON string)') {
+            $cand = 'CommonRedeem backend non-JSON (0x83750007)'; $rank = 15
+        } elseif ($line -match 'CommonRedeem\s*:.*(0x83750009|JSON value not found)') {
+            $cand = 'CommonRedeem missing JSON field (0x83750009)'; $rank = 14
+        } elseif ($line -match 'CommonRedeem\s*:.*(An error occurred while sending the request|HttpRequestException|WebException|timed out|timeout|operation was canceled)') {
+            $cand = 'CommonRedeem backend/network error'; $rank = 12
         } elseif ($line -match 'CommonRedeem\s*:.*(\u672a\u627e\u5230 JSON|JSON not found|Exception|Unknown error)') {
-            $cand = 'CommonRedeem backend non-JSON'; $rank = 1
+            $cand = 'CommonRedeem backend non-JSON'; $rank = 10
         }
         if ($rank -gt $bestRank) {
             $best = $cand
@@ -170,16 +181,87 @@ function Classify-AsusApiLines($lines, [datetime]$since) {
     return $best
 }
 
-function Get-RecentApiHint([datetime]$since) {
+function Get-RecentApiHint(
+    [datetime]$since,
+    [string]$logDir = $asusLogDir,
+    [int]$tailLines = 100
+) {
     try {
-        if (-not (Test-Path $asusLogDir)) { return '' }
-        $alog = Get-ChildItem -Path $asusLogDir -Filter 'AsusApi_*.log' -File -ErrorAction SilentlyContinue |
+        if ([string]::IsNullOrWhiteSpace($logDir) -or -not (Test-Path -LiteralPath $logDir)) { return '' }
+        $alog = Get-ChildItem -LiteralPath $logDir -Filter 'AsusApi_*.log' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if (-not $alog) { return '' }
-        $tail = Get-Content -LiteralPath $alog.FullName -Tail 30 -ErrorAction SilentlyContinue
+        $count = [Math]::Max(1, $tailLines)
+        $tail = Get-Content -LiteralPath $alog.FullName -Tail $count -Encoding UTF8 -ErrorAction SilentlyContinue
         return Classify-AsusApiLines $tail $since
     } catch {
         return ''
+    }
+}
+
+function Test-IsBackendFailure([string]$apiHint = '', [string]$result = '') {
+    if ($apiHint -and $apiHint -match 'MemberToken|CommonRedeem|429|rate-limit|0x83750007|0x83750009') {
+        return $true
+    }
+    if ($result -and $result -match 'backend|429|Rate limit|0x83750007|0x83750009') {
+        return $true
+    }
+    return $false
+}
+
+function Get-BackoffMs(
+    [int]$sleepMs,
+    [int]$maxBackoffMs,
+    [int]$consecFail,
+    [string]$apiHint = '',
+    [double]$jitterRatio = 0.0
+) {
+    $baseSleep = [Math]::Max(100, $sleepMs)
+    $capMs = [Math]::Max($baseSleep, $maxBackoffMs)
+    if ($consecFail -le 0 -or $capMs -le $baseSleep) {
+        return $baseSleep
+    }
+
+    $waitMs = $baseSleep
+    $isRateLimit = ($apiHint -and $apiHint -match 'MemberToken|429|rate-limit|0x83750007|0x83750009')
+    if ($isRateLimit) {
+        $mult = [Math]::Pow(2, [Math]::Min($consecFail, 4))
+        $floorBase = [Math]::Max(2500, $baseSleep)
+        $waitMs = [Math]::Min($capMs, [int]($floorBase * $mult))
+    } elseif ($consecFail -ge 2) {
+        $waitMs = [Math]::Min($capMs, [int]($baseSleep * (1 + 0.5 * ($consecFail - 1))))
+    }
+
+    if ($jitterRatio -gt 0.0 -and $waitMs -gt $baseSleep) {
+        $r = [Math]::Min(0.5, [Math]::Max(0.0, $jitterRatio))
+        $factor = (1.0 - $r) + ((Get-Random -Minimum 0.0 -Maximum 1.0) * (2.0 * $r))
+        $jittered = [int][Math]::Round($waitMs * $factor)
+        $waitMs = [Math]::Min($capMs, [Math]::Max($baseSleep, $jittered))
+    }
+
+    return $waitMs
+}
+
+function Clear-StaleStopFile([string]$path, [datetime]$processStartUtc) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) {
+        return $false
+    }
+    try {
+        $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if (-not $item) { return $false }
+        $startUtc = if ($processStartUtc.Kind -eq [System.DateTimeKind]::Local) {
+            $processStartUtc.ToUniversalTime()
+        } else {
+            $processStartUtc
+        }
+        $cutoffUtc = $startUtc.AddSeconds(-1)
+        if ($item.LastWriteTimeUtc -lt $cutoffUtc) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            return (-not (Test-Path -LiteralPath $path))
+        }
+        return $false
+    } catch {
+        return $false
     }
 }
 
@@ -209,272 +291,303 @@ function Dismiss-ModalDialog($win) {
     return $false
 }
 
-[IO.File]::WriteAllText($pidFile, "$PID", $utf8NoBom)
-if (Test-Path $stopFile) { Remove-Item $stopFile -Force -ErrorAction SilentlyContinue }
-Write-Log "=== redeem loop start sn=$sn model=$model cn=$cn interval=${interval}s submit=${submitDelay}s max=$maxAttempts maxBackendFail=$maxBackendFail ==="
+if ($MyInvocation.InvocationName -ne '.') {
+    if ([string]::IsNullOrWhiteSpace($cn)) { Write-Error 'cn is required'; exit 1 }
 
-$success = $false
-$missingTarget = 0
-$consecFail = 0
-$consecBackendFail = 0
-try {
-    for ($attempt = 1; $infinite -or $attempt -le $maxAttempts; $attempt++) {
-        if (Test-Path $stopFile) { Write-Log 'stop flag detected'; break }
+    $workerMutex = New-Object System.Threading.Mutex($false, 'Local\MyASUS_Redeem_Worker')
+    $hasMutex = $false
+    try {
+        $hasMutex = $workerMutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $hasMutex = $true
+        Write-Log 'recovered abandoned worker mutex Local\MyASUS_Redeem_Worker'
+    } catch {
+        try { $workerMutex.Dispose() } catch {}
+        throw
+    }
+    if (-not $hasMutex) {
+        try { $workerMutex.Dispose() } catch {}
+        Write-Log 'another redeem worker is already running (mutex Local\MyASUS_Redeem_Worker held); exiting'
+        exit 2
+    }
 
-        if ($sn -or $model -or $cn) {
-            try {
-                if (Test-Path $configPath) {
-                    $cfg = Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    if ($sn -and $cfg.sn -ne $sn) { Write-Log "config SN changed to $($cfg.sn); stop"; break }
-                    if ($model -and $cfg.model -ne $model) { Write-Log "config MODEL changed to $($cfg.model); stop"; break }
-                    if ($cn -and $cfg.cn -ne $cn) { Write-Log "config CN changed to $($cfg.cn); stop"; break }
-                }
-            } catch {}
-        }
-
-        $win = Get-MyAsusWindow
-        if (-not $win) { Write-Log 'MyASUS not running; stop'; break }
-
-        $ok = Find-ById $win 'OKBtn'
-        if ($ok) {
-            try { Invoke-El $ok; Write-Log 'dismissed previous dialog' } catch {}
-            Start-Sleep -Milliseconds 200
-            $win = Get-MyAsusWindow
-        }
-
-        $target = Find-TargetCouponItem $win $couponMatch
-        if (-not $target) {
-            Write-Log 'target coupon missing, navigating to User Center -> coupons'
-            $uc = Find-ByName $win 'User Center'
-            if ($uc) { try { Invoke-El $uc } catch {} }
-            if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
-            $win = Get-MyAsusWindow
-            $coupon = Find-ByName $win 'Member exclusive coupons'
-            if ($coupon) { try { Invoke-El $coupon } catch {} }
-            if (-not (Sleep-Stoppable 1800)) { Write-Log 'stop flag detected'; break }
-            $win = Get-MyAsusWindow
-            $target = Find-TargetCouponItem $win $couponMatch
-        }
-        if (-not $target) {
-            $visible = Get-CouponListNames $win
-            Write-Log ("attempt {0}: target coupon not found (match={1}); visible=[{2}]" -f $attempt, $couponMatch, ($visible -join ' | '))
-            $missingTarget++
-            if ($maxMissingTarget -gt 0 -and $missingTarget -ge $maxMissingTarget) {
-                Write-Log "target coupon missing $missingTarget times; stopping (no Gemini/Google AI coupon)"
-                break
-            }
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-
-        $missingTarget = 0
-        $selectedName = ''
-        try {
-            if (-not (Select-El $target)) { throw 'selection pattern rejected' }
-            $selectedName = $target.Current.Name
-            Write-Log "attempt ${attempt}: selected coupon $selectedName"
+    try {
+        $processStartUtc = try {
+            [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
         } catch {
-            Write-Log "attempt ${attempt}: coupon select failed: $($_.Exception.Message)"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
+            [datetime]::UtcNow
         }
-        if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
-        $win = Get-MyAsusWindow
-        $redeem = Find-ById $win 'RedeemItemButton'
-        if (-not $redeem) {
-            Write-Log "attempt ${attempt}: detail redeem button missing; wait"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-        $redeemName = $redeem.Current.Name
-        if ($redeemName -notmatch 'Redeem') {
-            Write-Log "attempt ${attempt}: detail button is '$redeemName', not Redeem NOW; wait"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
+        [IO.File]::WriteAllText($pidFile, "$PID", $utf8NoBom)
+        $clearedStop = Clear-StaleStopFile -path $stopFile -processStartUtc $processStartUtc
+        Write-Log "=== redeem loop start sn=$sn model=$model cn=$cn interval=${interval}s submit=${submitDelay}s max=$maxAttempts maxBackendFail=$maxBackendFail ==="
+        if ($clearedStop) {
+            Write-Log 'cleared stale stop flag from previous run'
+        } elseif (Test-Path -LiteralPath $stopFile) {
+            Write-Log 'preserved fresh stop flag written near worker startup'
         }
 
-        Write-Log "attempt ${attempt}: click $redeemName"
-        try { Invoke-El $redeem } catch {
-            Write-Log "attempt ${attempt}: redeem click failed: $($_.Exception.Message)"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
+        $success = $false
+        $missingTarget = 0
+        $consecFail = 0
+        $consecBackendFail = 0
+        try {
+            for ($attempt = 1; $infinite -or $attempt -le $maxAttempts; $attempt++) {
+                if (Test-Path $stopFile) { Write-Log 'stop flag detected'; break }
 
-        $edit = $null
-        for ($i = 0; $i -lt 50; $i++) {
-            if (Test-Path $stopFile) { break }
-            $win = Get-MyAsusWindow
-            $edit = Find-ById $win 'CnTF'
-            if ($edit) { break }
-            Start-Sleep -Milliseconds 100
-        }
-        if (Test-Path $stopFile) { Write-Log 'stop flag detected'; break }
-        if (-not $edit) {
-            Write-Log "attempt ${attempt}: CN dialog not found"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-
-        $readback = $null
-        $cnOk = $false
-        $submitWaitMs = [Math]::Max(100, [int]($submitDelay * 1000))
-        for ($tryCn = 1; $tryCn -le 3; $tryCn++) {
-            try {
-                $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-                if ($tryCn -gt 1) {
-                    $vp.SetValue('')
-                    Start-Sleep -Milliseconds 80
+                if ($sn -or $model -or $cn) {
+                    try {
+                        if (Test-Path $configPath) {
+                            $cfg = Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                            if ($sn -and $cfg.sn -ne $sn) { Write-Log "config SN changed to $($cfg.sn); stop"; break }
+                            if ($model -and $cfg.model -ne $model) { Write-Log "config MODEL changed to $($cfg.model); stop"; break }
+                            if ($cn -and $cfg.cn -ne $cn) { Write-Log "config CN changed to $($cfg.cn); stop"; break }
+                        }
+                    } catch {}
                 }
-                $vp.SetValue($cn)
-                Start-Sleep -Milliseconds $(if ($tryCn -eq 1) { $submitWaitMs } else { 250 })
-                $readback = $vp.Current.Value
-                Write-Log "attempt ${attempt}: CN field readback='$readback' (try=$tryCn)"
-                if ($readback -eq $cn) {
-                    $cnOk = $true
+
+                $win = Get-MyAsusWindow
+                if (-not $win) { Write-Log 'MyASUS not running; stop'; break }
+
+                $ok = Find-ById $win 'OKBtn'
+                if ($ok) {
+                    try { Invoke-El $ok; Write-Log 'dismissed previous dialog' } catch {}
+                    Start-Sleep -Milliseconds 200
+                    $win = Get-MyAsusWindow
+                }
+
+                $target = Find-TargetCouponItem $win $couponMatch
+                if (-not $target) {
+                    Write-Log 'target coupon missing, navigating to User Center -> coupons'
+                    $uc = Find-ByName $win 'User Center'
+                    if ($uc) { try { Invoke-El $uc } catch {} }
+                    if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
+                    $win = Get-MyAsusWindow
+                    $coupon = Find-ByName $win 'Member exclusive coupons'
+                    if ($coupon) { try { Invoke-El $coupon } catch {} }
+                    if (-not (Sleep-Stoppable 1800)) { Write-Log 'stop flag detected'; break }
+                    $win = Get-MyAsusWindow
+                    $target = Find-TargetCouponItem $win $couponMatch
+                }
+                if (-not $target) {
+                    $visible = Get-CouponListNames $win
+                    Write-Log ("attempt {0}: target coupon not found (match={1}); visible=[{2}]" -f $attempt, $couponMatch, ($visible -join ' | '))
+                    $missingTarget++
+                    if ($maxMissingTarget -gt 0 -and $missingTarget -ge $maxMissingTarget) {
+                        Write-Log "target coupon missing $missingTarget times; stopping (no Gemini/Google AI coupon)"
+                        break
+                    }
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                $missingTarget = 0
+                $selectedName = ''
+                try {
+                    if (-not (Select-El $target)) { throw 'selection pattern rejected' }
+                    $selectedName = $target.Current.Name
+                    Write-Log "attempt ${attempt}: selected coupon $selectedName"
+                } catch {
+                    Write-Log "attempt ${attempt}: coupon select failed: $($_.Exception.Message)"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+                if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
+                $win = Get-MyAsusWindow
+                $redeem = Find-ById $win 'RedeemItemButton'
+                if (-not $redeem) {
+                    Write-Log "attempt ${attempt}: detail redeem button missing; wait"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+                $redeemName = $redeem.Current.Name
+                if ($redeemName -notmatch 'Redeem') {
+                    Write-Log "attempt ${attempt}: detail button is '$redeemName', not Redeem NOW; wait"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                Write-Log "attempt ${attempt}: click $redeemName"
+                try { Invoke-El $redeem } catch {
+                    Write-Log "attempt ${attempt}: redeem click failed: $($_.Exception.Message)"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                $edit = $null
+                for ($i = 0; $i -lt 50; $i++) {
+                    if (Test-Path $stopFile) { break }
+                    $win = Get-MyAsusWindow
+                    $edit = Find-ById $win 'CnTF'
+                    if ($edit) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                if (Test-Path $stopFile) { Write-Log 'stop flag detected'; break }
+                if (-not $edit) {
+                    Write-Log "attempt ${attempt}: CN dialog not found"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                $readback = $null
+                $cnOk = $false
+                $submitWaitMs = [Math]::Max(100, [int]($submitDelay * 1000))
+                for ($tryCn = 1; $tryCn -le 3; $tryCn++) {
+                    try {
+                        $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                        if ($tryCn -gt 1) {
+                            $vp.SetValue('')
+                            Start-Sleep -Milliseconds 80
+                        }
+                        $vp.SetValue($cn)
+                        Start-Sleep -Milliseconds $(if ($tryCn -eq 1) { $submitWaitMs } else { 250 })
+                        $readback = $vp.Current.Value
+                        Write-Log "attempt ${attempt}: CN field readback='$readback' (try=$tryCn)"
+                        if ($readback -eq $cn) {
+                            $cnOk = $true
+                            break
+                        }
+                    } catch {
+                        Write-Log "attempt ${attempt}: set/read CN failed (try=$tryCn): $($_.Exception.Message)"
+                    }
+                }
+                if (-not $cnOk) {
+                    Write-Log "attempt ${attempt}: CN readback mismatch ('$readback' != '$cn'); aborting submit"
+                    $win = Get-MyAsusWindow
+                    if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog after mismatch" }
+                    $consecFail++
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                Start-Sleep -Milliseconds 100
+                $send = $null
+                for ($w = 0; $w -lt 10; $w++) {
+                    $win = Get-MyAsusWindow
+                    $send = Find-ById $win 'SubmitBtn'
+                    if ($send -and $send.Current.IsEnabled) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                if (-not $send) {
+                    Write-Log "attempt ${attempt}: Send button not found"
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+                if (-not $send.Current.IsEnabled) {
+                    Write-Log "attempt ${attempt}: Send button disabled (IsEnabled=False); aborting submit"
+                    $win = Get-MyAsusWindow
+                    if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog while Send disabled" }
+                    $consecFail++
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                $preClip = ''
+                try { $preClip = [string](Get-Clipboard -Raw) } catch {}
+                try {
+                    Write-Log "attempt ${attempt}: send enabled=$($send.Current.IsEnabled)"
+                    $submitAt = Get-Date
+                    Invoke-El $send
+                    Write-Log "attempt ${attempt}: submitted CN=$cn"
+                } catch {
+                    Write-Log "attempt ${attempt}: Send failed: $($_.Exception.Message)"
+                    $win = Get-MyAsusWindow
+                    Dismiss-ModalDialog $win | Out-Null
+                    $consecFail++
+                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    continue
+                }
+
+                $result = 'timeout'
+                for ($i = 0; $i -lt 60; $i++) {
+                    if (Test-Path $stopFile) { $result = 'stopped'; break }
+                    Start-Sleep -Milliseconds 100
+                    $win = Get-MyAsusWindow
+                    if (-not $win) { $result = 'process-gone'; break }
+                    $names = Get-VisibleNames $win
+                    $successHits = @($names | Where-Object { $_ -match 'successful|Success!|Success |Redeem code|redeem code|Congratulations|Open Google|Redemption complete' })
+                    if ($successHits.Count -gt 0) {
+                        $success = $true
+                        $result = 'SUCCESS: ' + ($successHits -join ' | ')
+                        break
+                    }
+                    $ok = Find-ById $win 'OKBtn'
+                    if ($ok) {
+                        $errHits = @($names | Where-Object { $_ -match 'Redemption failed|backend|Error message|Please try again|invalid|Invalid|failed|expired|already' } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Select-Object -Unique)
+                        if ($errHits.Count -eq 0) {
+                            $ignoreRe = '^(OK|Cancel|Close|Submit|Send|User Center|Member exclusive coupons|Redeem NOW!?)$'
+                            $errHits = @($names | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ -and $_ -notmatch $ignoreRe -and $_ -ne $selectedName } | Select-Object -Last 3)
+                        }
+                        $result = 'failed: ' + (($errHits | Select-Object -First 3) -join ' | ')
+                        try { Invoke-El $ok; Write-Log "attempt ${attempt}: dismissed failure dialog" } catch {}
+                        Start-Sleep -Milliseconds 150
+                        break
+                    }
+                }
+                Write-Log "attempt ${attempt}: $result"
+                if ($success) {
+                    try {
+                        $actLink = $null
+                        for ($k = 0; $k -lt 12; $k++) {
+                            try {
+                                $clip = [string](Get-Clipboard -Raw)
+                                $actLink = Select-ActivationUrl $clip $preClip
+                                if ($actLink) { break }
+                            } catch {}
+                            Start-Sleep -Milliseconds 300
+                        }
+                        if ($actLink) {
+                            Write-Log "ACTIVATION_LINK=$actLink"
+                            $safe = ($sn -replace '[^A-Za-z0-9_-]', '_')
+                            if (-not $safe) { $safe = 'unknown' }
+                            $linkFile = Join-Path $PSScriptRoot "activation_link_${safe}.txt"
+                            [IO.File]::WriteAllText($linkFile, $actLink, $utf8NoBom)
+                            Write-Log "saved activation link to $linkFile"
+                        } else {
+                            Write-Log 'ACTIVATION_LINK not found in clipboard'
+                        }
+                    } catch {
+                        Write-Log "clipboard read failed: $($_.Exception.Message)"
+                    }
+                    Write-Log '=== SUCCESS detected; dumping UI and stopping ==='
+                    $win = Get-MyAsusWindow
+                    Get-VisibleNames $win | Where-Object { $_ -match 'Google|Redeem|Code|code|Link|link|Open|Success|success' } | ForEach-Object { Write-Log "  UI: $_" }
                     break
                 }
-            } catch {
-                Write-Log "attempt ${attempt}: set/read CN failed (try=$tryCn): $($_.Exception.Message)"
-            }
-        }
-        if (-not $cnOk) {
-            Write-Log "attempt ${attempt}: CN readback mismatch ('$readback' != '$cn'); aborting submit"
-            $win = Get-MyAsusWindow
-            if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog after mismatch" }
-            $consecFail++
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-
-        Start-Sleep -Milliseconds 100
-        $send = $null
-        for ($w = 0; $w -lt 10; $w++) {
-            $win = Get-MyAsusWindow
-            $send = Find-ById $win 'SubmitBtn'
-            if ($send -and $send.Current.IsEnabled) { break }
-            Start-Sleep -Milliseconds 100
-        }
-        if (-not $send) {
-            Write-Log "attempt ${attempt}: Send button not found"
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-        if (-not $send.Current.IsEnabled) {
-            Write-Log "attempt ${attempt}: Send button disabled (IsEnabled=False); aborting submit"
-            $win = Get-MyAsusWindow
-            if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog while Send disabled" }
-            $consecFail++
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-
-        $preClip = ''
-        try { $preClip = [string](Get-Clipboard -Raw) } catch {}
-        try {
-            Write-Log "attempt ${attempt}: send enabled=$($send.Current.IsEnabled)"
-            $submitAt = Get-Date
-            Invoke-El $send
-            Write-Log "attempt ${attempt}: submitted CN=$cn"
-        } catch {
-            Write-Log "attempt ${attempt}: Send failed: $($_.Exception.Message)"
-            $win = Get-MyAsusWindow
-            Dismiss-ModalDialog $win | Out-Null
-            $consecFail++
-            if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
-            continue
-        }
-
-        $result = 'timeout'
-        for ($i = 0; $i -lt 60; $i++) {
-            if (Test-Path $stopFile) { $result = 'stopped'; break }
-            Start-Sleep -Milliseconds 100
-            $win = Get-MyAsusWindow
-            if (-not $win) { $result = 'process-gone'; break }
-            $names = Get-VisibleNames $win
-            $successHits = @($names | Where-Object { $_ -match 'successful|Success!|Success |Redeem code|redeem code|Congratulations|Open Google|Redemption complete' })
-            if ($successHits.Count -gt 0) {
-                $success = $true
-                $result = 'SUCCESS: ' + ($successHits -join ' | ')
-                break
-            }
-            $ok = Find-ById $win 'OKBtn'
-            if ($ok) {
-                $errHits = @($names | Where-Object { $_ -match 'Redemption failed|backend|Error message|Please try again|invalid|Invalid|failed|expired|already' } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Select-Object -Unique)
-                if ($errHits.Count -eq 0) {
-                    $ignoreRe = '^(OK|Cancel|Close|Submit|Send|User Center|Member exclusive coupons|Redeem NOW!?)$'
-                    $errHits = @($names | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ -and $_ -notmatch $ignoreRe -and $_ -ne $selectedName } | Select-Object -Last 3)
-                }
-                $result = 'failed: ' + (($errHits | Select-Object -First 3) -join ' | ')
-                try { Invoke-El $ok; Write-Log "attempt ${attempt}: dismissed failure dialog" } catch {}
-                Start-Sleep -Milliseconds 150
-                break
-            }
-        }
-        Write-Log "attempt ${attempt}: $result"
-        if ($success) {
-            try {
-                $actLink = $null
-                for ($k = 0; $k -lt 12; $k++) {
-                    try {
-                        $clip = [string](Get-Clipboard -Raw)
-                        $actLink = Select-ActivationUrl $clip $preClip
-                        if ($actLink) { break }
-                    } catch {}
-                    Start-Sleep -Milliseconds 300
-                }
-                if ($actLink) {
-                    Write-Log "ACTIVATION_LINK=$actLink"
-                    $safe = ($sn -replace '[^A-Za-z0-9_-]', '_')
-                    if (-not $safe) { $safe = 'unknown' }
-                    $linkFile = Join-Path $PSScriptRoot "activation_link_${safe}.txt"
-                    [IO.File]::WriteAllText($linkFile, $actLink, $utf8NoBom)
-                    Write-Log "saved activation link to $linkFile"
+                if ($result -eq 'stopped') { break }
+                $waitMs = $sleepMs
+                if ($result -like 'failed:*' -or $result -eq 'timeout') {
+                    $consecFail++
+                    $apiHint = Get-RecentApiHint $submitAt
+                    if ($apiHint) {
+                        Write-Log "attempt ${attempt}: api_hint=$apiHint"
+                    }
+                    if (Test-IsBackendFailure $apiHint $result) {
+                        $consecBackendFail++
+                    } else {
+                        $consecBackendFail = 0
+                    }
+                    if ($maxBackendFail -gt 0 -and $consecBackendFail -ge $maxBackendFail) {
+                        Write-Log "stopping: ASUS backend/MemberToken failed $consecBackendFail times consecutively (last_hint='$apiHint'); wait and retry later"
+                        break
+                    }
+                    if ($maxBackoff -gt 0) {
+                        $waitMs = Get-BackoffMs -sleepMs $sleepMs -maxBackoffMs $maxBackoffMs -consecFail $consecFail -apiHint $apiHint -jitterRatio 0.15
+                        if ($waitMs -gt $sleepMs) {
+                            Write-Log ("attempt {0}: backoff {1:N1}s (consec_fail={2})" -f $attempt, ($waitMs / 1000.0), $consecFail)
+                        }
+                    }
                 } else {
-                    Write-Log 'ACTIVATION_LINK not found in clipboard'
+                    $consecFail = 0
+                    $consecBackendFail = 0
                 }
-            } catch {
-                Write-Log "clipboard read failed: $($_.Exception.Message)"
+                if (-not (Sleep-Stoppable $waitMs)) { Write-Log 'stop flag detected'; break }
             }
-            Write-Log '=== SUCCESS detected; dumping UI and stopping ==='
-            $win = Get-MyAsusWindow
-            Get-VisibleNames $win | Where-Object { $_ -match 'Google|Redeem|Code|code|Link|link|Open|Success|success' } | ForEach-Object { Write-Log "  UI: $_" }
-            break
+        } finally {
+            Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+            Write-Log '=== redeem loop end ==='
         }
-        if ($result -eq 'stopped') { break }
-        $waitMs = $sleepMs
-        if ($result -like 'failed:*' -or $result -eq 'timeout') {
-            $consecFail++
-            $apiHint = Get-RecentApiHint $submitAt
-            if ($apiHint) {
-                Write-Log "attempt ${attempt}: api_hint=$apiHint"
-            }
-            if ($apiHint -match 'MemberToken|CommonRedeem|429|rate-limit' -or $result -match 'backend|429|Rate limit') {
-                $consecBackendFail++
-            } else {
-                $consecBackendFail = 0
-            }
-            if ($maxBackendFail -gt 0 -and $consecBackendFail -ge $maxBackendFail) {
-                Write-Log "stopping: ASUS backend/MemberToken failed $consecBackendFail times consecutively (last_hint='$apiHint'); wait and retry later"
-                break
-            }
-            if ($maxBackoff -gt 0 -and $consecFail -ge 2) {
-                if ($apiHint -match 'MemberToken|429|rate-limit') {
-                    $mult = [Math]::Pow(2, [Math]::Min($consecFail - 1, 4))
-                    $waitMs = [Math]::Min($maxBackoffMs, [Math]::Max(3000, [int]($sleepMs * $mult)))
-                } else {
-                    $waitMs = [Math]::Min($maxBackoffMs, [int]($sleepMs * (1 + 0.5 * ($consecFail - 1))))
-                }
-                if ($waitMs -gt $sleepMs) {
-                    Write-Log ("attempt {0}: backoff {1:N1}s (consec_fail={2})" -f $attempt, ($waitMs / 1000.0), $consecFail)
-                }
-            }
-        } else {
-            $consecFail = 0
-            $consecBackendFail = 0
-        }
-        if (-not (Sleep-Stoppable $waitMs)) { Write-Log 'stop flag detected'; break }
+    } finally {
+        try { $workerMutex.ReleaseMutex() } catch {}
+        try { $workerMutex.Dispose() } catch {}
     }
-} finally {
-    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-    Write-Log '=== redeem loop end ==='
 }
