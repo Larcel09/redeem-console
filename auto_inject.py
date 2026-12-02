@@ -306,17 +306,11 @@ def is_valid_model_field(mp, field_addr, mt):
     vals = [mp.q(field_addr + off) for off in (0, 8, 16, 24, 32, 40)]
     if any(v is None for v in vals):
         return False
-    # Slot 0 (CurrentDeviceSN) may be null (0) or a valid System.String; slots 1..5 must be valid System.Strings.
-    if vals[0] != 0 and (mp.q(vals[0]) != mt or mp.str_at(vals[0], mt) is None):
-        return False
-    if any(v == 0 for v in vals[1:]):
-        return False
-    if mp.q(vals[1]) != mt or mp.str_at(vals[1], mt) != '':
-        return False
-    for v in vals[2:]:
-        if mp.q(v) != mt or mp.str_at(v, mt) is None:
+    for v in vals:
+        if v != 0 and (mp.q(v) != mt or mp.str_at(v, mt) is None):
             return False
-    return True
+    non_null_siblings = sum(1 for v in vals[1:] if v != 0)
+    return non_null_siblings >= 2
 
 def run_for_pid(pid, args, deadline):
     log.info('attaching to AsusMyASUS pid=%d', pid)
@@ -339,10 +333,14 @@ def run_for_pid(pid, args, deadline):
             if deadline and time.time() > deadline:
                 return
             mp.refresh_regions()
+            found_all = set()
             for m in models:
-                fields, mt = find_model_fields(mp, m, mt, None)
-                if fields:
-                    break
+                found_m, mt2 = find_model_fields(mp, m, mt, None)
+                if found_m:
+                    found_all.update(found_m)
+                if mt2:
+                    mt = mt2
+            fields = sorted(found_all)
             if fields:
                 break
             if attempt % 3 == 0:

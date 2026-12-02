@@ -314,3 +314,49 @@ def test_run_for_pid_drops_gc_reused_field_without_corrupting_other_object(monke
     # Must NOT overwrite the GC-reused AutomationPeer slot with a System.String pointer!
     assert mp.q(field_addr) == other_obj_ptr
     assert mp.q(field_addr + 16) == other_obj_ptr
+
+
+def test_is_valid_model_field_accepts_populated_sibling_strings_after_navigation():
+    mp = _make_base_process()
+    heap_base = 0x10000000
+    mp.add_region(heap_base, 0x2000)
+
+    sn_ptr = _write_dotnet_string(mp, heap_base + 0x100, "TESTSN000000001")
+    populated_sibling_ptr = _write_dotnet_string(mp, heap_base + 0x200, "ACTIVE_STATE")
+    model_ptr = _write_dotnet_string(mp, heap_base + 0x300, "TESTMODEL")
+    field_addr = _write_model_instance(mp, heap_base + 0x800, sn_ptr, populated_sibling_ptr, model_ptr)
+
+    assert auto_inject.is_valid_model_field(mp, field_addr, STRING_MT) is True
+
+
+def test_run_for_pid_discovers_fields_across_all_models_not_just_first(monkeypatch):
+    mp = _make_base_process()
+    heap_base = 0x10000000
+    mp.add_region(heap_base, 0x2000)
+
+    empty_ptr = _write_dotnet_string(mp, heap_base + 0x100, "")
+    override_model_ptr = _write_dotnet_string(mp, heap_base + 0x200, "TESTMODEL")
+    orig_model_ptr = _write_dotnet_string(mp, heap_base + 0x300, "ORIGMODEL")
+    field_override = _write_model_instance(mp, heap_base + 0x800, empty_ptr, empty_ptr, override_model_ptr)
+    field_orig = _write_model_instance(mp, heap_base + 0x900, empty_ptr, empty_ptr, orig_model_ptr)
+
+    now = [1000.0]
+
+    def fake_sleep(dt):
+        now[0] += dt
+
+    monkeypatch.setattr(auto_inject, "MemProcess", lambda pid: mp)
+    monkeypatch.setattr(auto_inject, "time", types.SimpleNamespace(time=lambda: now[0], sleep=fake_sleep))
+
+    args = types.SimpleNamespace(
+        sn="TESTSN000000001",
+        model="ORIGMODEL",
+        model_override="TESTMODEL",
+        discover_models="",
+        interval=0.05,
+    )
+    auto_inject.run_for_pid(7160, args, deadline=1000.05)
+
+    assert mp.str_at(mp.q(field_override), STRING_MT) == "TESTSN000000001"
+    assert mp.str_at(mp.q(field_orig), STRING_MT) == "TESTSN000000001"
+    assert mp.str_at(mp.q(field_orig + 16), STRING_MT) == "TESTMODEL"
