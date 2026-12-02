@@ -521,18 +521,43 @@ def switch(sn, model, cn):
     return {"ok": r.returncode == 0, "output": out}
 
 
-def daemon_start():
+def daemon_start(wait_seconds=2.0):
     dpid = read_pid(DAEMON_PID)
     if dpid and pid_alive(dpid):
         return {"ok": True, "already": True, "pid": dpid}
     exe = PYTHONW if os.path.exists(PYTHONW) else sys.executable
-    subprocess.Popen(
+    p = subprocess.Popen(
         [exe, DAEMON_SCRIPT, "start"],
         creationflags=CREATE_NO_WINDOW,
         close_fds=True,
     )
-    log("daemon start requested")
-    return {"ok": True}
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        rc = p.poll()
+        if rc is not None:
+            tail = read_tail_lines(DAEMON_LOG, max_lines=5)
+            last_line = tail[-1].strip() if tail else ""
+            if any("another daemon instance is running" in line for line in tail):
+                err = (
+                    "Another myasus_daemon.py instance is already running "
+                    "(possibly from another folder/checkout). Stop the existing daemon first."
+                )
+            else:
+                err = "Daemon exited immediately (rc=%d)%s" % (
+                    rc,
+                    (": " + last_line) if last_line else "",
+                )
+            log("daemon start failed: %s" % err)
+            return {"ok": False, "error": err}
+        dpid = read_pid(DAEMON_PID)
+        if dpid == p.pid and pid_alive(dpid):
+            log("daemon started pid=%d" % dpid)
+            return {"ok": True, "pid": dpid}
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    log("daemon start requested pid=%d" % p.pid)
+    return {"ok": True, "pid": p.pid}
 
 
 def daemon_stop():

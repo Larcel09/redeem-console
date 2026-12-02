@@ -366,3 +366,47 @@ def test_dashboard_html_contains_backend_fail_and_log_selector(monkeypatch, tmp_
     assert "maxBackendFail" in html
     assert "need_force" in html
     assert "/api/logs?name=" in html
+
+
+def test_daemon_start_reports_error_when_mutex_held_by_another_instance(monkeypatch, tmp_path):
+    paths = _patch_dashboard_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(myasus_dashboard, "pid_alive", lambda pid: False)
+
+    class ExitedDaemonProc:
+        pid = 42420
+
+        def poll(self):
+            return 1
+
+    def fake_popen(cmd, **kwargs):
+        paths["DAEMON_LOG"].write_text(
+            "[2026-12-03 02:38:40] another daemon instance is running; exit\n",
+            encoding="utf-8",
+        )
+        return ExitedDaemonProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    res = myasus_dashboard.daemon_start()
+    assert res["ok"] is False
+    assert "already running" in res["error"].lower()
+
+
+def test_daemon_start_returns_pid_when_daemon_starts_cleanly(monkeypatch, tmp_path):
+    paths = _patch_dashboard_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(myasus_dashboard, "pid_alive", lambda pid: pid == 42421)
+
+    class RunningDaemonProc:
+        pid = 42421
+
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, **kwargs):
+        paths["DAEMON_PID"].write_text("42421", encoding="utf-8")
+        return RunningDaemonProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    res = myasus_dashboard.daemon_start()
+    assert res == {"ok": True, "pid": 42421}
