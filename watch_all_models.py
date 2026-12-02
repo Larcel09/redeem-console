@@ -49,7 +49,9 @@ def _patch_field_slot(mp, addr, obj_addr, expected_text, mt, label, base_field):
         obj_addr, recreated = ai.ensure_remote_string(mp, obj_addr, expected_text, mt)
         if recreated:
             print("%s recreated remote string %#x" % (label, obj_addr), flush=True)
-        mp.write(addr, struct.pack("<Q", obj_addr))
+        if not mp.write(addr, struct.pack("<Q", obj_addr)):
+            print("%s write failed %#x" % (label, base_field), flush=True)
+            return obj_addr, False
         print("%s rewrite %#x" % (label, base_field), flush=True)
     return obj_addr, True
 

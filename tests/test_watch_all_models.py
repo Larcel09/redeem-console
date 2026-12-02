@@ -168,3 +168,37 @@ def test_watch_models_exits_cleanly_when_process_dies(monkeypatch):
     )
     assert rc2 == 0
     assert sleeps == []
+
+
+def test_patch_field_slot_returns_false_and_logs_on_write_failure(monkeypatch, capsys):
+    mp = _make_base_process()
+    heap_base = 0x10000000
+    mp.add_region(heap_base, 0x1000)
+
+    empty_ptr = _write_dotnet_string(mp, heap_base + 0x100, "")
+    orig_model_ptr = _write_dotnet_string(mp, heap_base + 0x200, "ORIGMODEL")
+    sn_ptr = _write_dotnet_string(mp, heap_base + 0x300, "TESTSN000000001")
+    field_addr = _write_model_instance(mp, heap_base + 0x800, empty_ptr, empty_ptr, orig_model_ptr)
+
+    orig_write = mp.write
+    monkeypatch.setattr(
+        mp,
+        "write",
+        lambda addr, data: False if addr == field_addr else orig_write(addr, data),
+    )
+
+    new_obj, ok = watch_all_models._patch_field_slot(
+        mp,
+        field_addr,
+        sn_ptr,
+        "TESTSN000000001",
+        STRING_MT,
+        "SN",
+        field_addr,
+    )
+    out = capsys.readouterr().out
+
+    assert ok is False
+    assert new_obj == sn_ptr
+    assert "SN rewrite" not in out
+    assert "failed" in out.lower()
