@@ -112,6 +112,9 @@ class MemProcess:
             False, pid)
         if not self.h:
             raise OSError('OpenProcess failed: %d' % ctypes.get_last_error())
+        self.refresh_regions()
+
+    def refresh_regions(self):
         self.regions = []
         addr = 0
         while addr < 0x7FFFFFFFFFFF:
@@ -126,6 +129,7 @@ class MemProcess:
                 self.regions.append((base, size, m.Protect, m.Type))
             addr = base + size
         self._bases = [r[0] for r in self.regions]
+        return self.regions
 
     def region_of(self, addr):
         # small linear scan is fine; regions count ~3k
@@ -194,7 +198,10 @@ class MemProcess:
             return None
 
     def scan(self, needle_bytes, chunk=4 * 1024 * 1024):
-        hits = []
+        if not needle_bytes:
+            return []
+        overlap = max(0, len(needle_bytes) - 1)
+        hits = set()
         for base, size, prot, typ in self.regions:
             off = 0
             while off < size:
@@ -206,10 +213,12 @@ class MemProcess:
                         i = d.find(needle_bytes, pos)
                         if i < 0:
                             break
-                        hits.append(base + off + i)
+                        hits.add(base + off + i)
                         pos = i + 1
-                off += sz
-        return hits
+                if off + sz >= size:
+                    break
+                off += max(1, sz - overlap)
+        return sorted(hits)
 
     def scan_qword(self, value, chunk=4 * 1024 * 1024):
         pat = struct.pack('<Q', value)
@@ -286,6 +295,12 @@ def find_model_fields(mp, model, mt_hint=None, sn_expected=None):
             fields.append(ref - 16)
     return sorted(set(fields)), mt
 
+def ensure_remote_string(mp, obj_addr, expected_text, mt):
+    """Validate an existing remote System.String and recreate unmanaged if moved/invalid."""
+    if obj_addr and mp.str_at(obj_addr, mt) == expected_text:
+        return obj_addr, False
+    return mp.create_remote_string(expected_text, mt), True
+
 def run_for_pid(pid, args, deadline):
     log.info('attaching to AsusMyASUS pid=%d', pid)
     try:
@@ -306,6 +321,7 @@ def run_for_pid(pid, args, deadline):
         for attempt in range(1, 121):
             if deadline and time.time() > deadline:
                 return
+            mp.refresh_regions()
             for m in models:
                 fields, mt = find_model_fields(mp, m, mt, None)
                 if fields:
@@ -358,17 +374,17 @@ def run_for_pid(pid, args, deadline):
                 if s == args.sn:
                     last_good = cur
                     continue
-                if mp.str_at(last_good, mt) != args.sn:
-                    try:
-                        last_good = mp.create_remote_string(args.sn, mt)
+                try:
+                    last_good, recreated = ensure_remote_string(mp, last_good, args.sn, mt)
+                    if recreated:
                         log.info('recreated unmanaged SN string %#x', last_good)
-                    except Exception as e:
-                        log.warning('create string failed: %s', e)
-                        fields.remove(f)
-                        continue
+                except Exception as e:
+                    log.warning('create string failed: %s', e)
+                    fields.remove(f)
+                    continue
                 ok = mp.write(f, struct.pack('<Q', last_good))
                 log.info('rewrite %#x (was %r) ok=%s', f, s, ok)
-            if args.model_override and model_obj:
+            if args.model_override:
                 for f in list(fields):
                     mf = f + 16
                     curm = mp.q(mf)
@@ -376,6 +392,14 @@ def run_for_pid(pid, args, deadline):
                         continue
                     curm_str = mp.str_at(curm, mt)
                     if curm_str != args.model_override:
+                        try:
+                            model_obj, recreated = ensure_remote_string(mp, model_obj, args.model_override, mt)
+                            if recreated:
+                                log.info('recreated unmanaged model string %#x (%r)', model_obj, args.model_override)
+                        except Exception as e:
+                            log.warning('create model string failed: %s', e)
+                            fields.remove(f)
+                            continue
                         okm = mp.write(mf, struct.pack('<Q', model_obj))
                         log.info('rewrite model %#x (was %r) ok=%s', mf, curm_str, okm)
             if not fields:
@@ -384,6 +408,36 @@ def run_for_pid(pid, args, deadline):
             time.sleep(args.interval)
     finally:
         mp.close()
+
+def watch_loop(args, deadline):
+    launched = False
+    last_pid = None
+    while True:
+        if deadline and time.time() > deadline:
+            log.info('overall duration elapsed')
+            return 0
+        pids = find_pids()
+        if not pids:
+            if getattr(args, 'launch', False) and not launched:
+                log.info('MyASUS not running; launching via shell:AppsFolder')
+                subprocess.Popen(['explorer.exe', r'shell:AppsFolder\B9ECED6F.ASUSPCAssistant_qmba6cd70vzyy!App'])
+                launched = True
+            if last_pid is not None:
+                log.info('AsusMyASUS exited')
+                last_pid = None
+            time.sleep(2)
+            continue
+        pid = pids[0]
+        if pid != last_pid:
+            last_pid = pid
+            run_for_pid(pid, args, deadline)
+            if deadline and time.time() > deadline:
+                log.info('overall duration elapsed')
+                return 0
+            last_pid = None
+            time.sleep(2)
+            continue
+        time.sleep(1)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -403,30 +457,7 @@ def main():
         return 2
     log.info('=== auto_inject start sn=%s interval=%.3fs duration=%s ===', args.sn, args.interval, args.duration or 'forever')
     deadline = time.time() + args.duration if args.duration > 0 else None
-    launched = False
-    last_pid = None
-    while True:
-        if deadline and time.time() > deadline:
-            log.info('overall duration elapsed')
-            return 0
-        pids = find_pids()
-        if not pids:
-            if args.launch and not launched:
-                log.info('MyASUS not running; launching via shell:AppsFolder')
-                subprocess.Popen(['explorer.exe', r'shell:AppsFolder\B9ECED6F.ASUSPCAssistant_qmba6cd70vzyy!App'])
-                launched = True
-            if last_pid is not None:
-                log.info('AsusMyASUS exited')
-                last_pid = None
-            time.sleep(2)
-            continue
-        pid = pids[0]
-        if pid != last_pid:
-            last_pid = pid
-            run_for_pid(pid, args, deadline)
-            if deadline and time.time() > deadline:
-                return 0
-        time.sleep(1)
+    return watch_loop(args, deadline)
 
 if __name__ == '__main__':
     try:
