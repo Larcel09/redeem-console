@@ -6,10 +6,6 @@
 > - **History force-push timestamp**: `2026-12-01 03:10 (UTC+8)` (`2026-12-01T03:10:00+08:00`)
 > - **Mandatory sync rule**: This repository underwent a squashed force-push on `2026-12-01 03:10 (UTC+8)`. **If your local clone/pull predates that timestamp, even with the same version tag, re-clone or run the following commands to force-sync** (untracked `kv_extract.json` and `daemon_config.json` will be preserved):
 >
-> ```powershell
-> git fetch origin --tags
-> git reset --hard origin/main
-> ```
 
 Local Windows console for switching injected SN/model targets, running the UI redemption worker, and capturing the Google activation link upon success.
 
