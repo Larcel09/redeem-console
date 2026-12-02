@@ -44,10 +44,38 @@ function Write-Log([string]$msg) {
     Write-Host $line
 }
 
+function Get-MyAsusWindowFromCandidates($handles, [scriptblock]$fromHandle, [scriptblock]$fallbackWindow) {
+    foreach ($h in @($handles)) {
+        if ($null -eq $h -or $h -eq [IntPtr]::Zero) { continue }
+        try {
+            $el = & $fromHandle $h
+            if ($el) { return $el }
+        } catch {}
+    }
+    if ($fallbackWindow) {
+        try {
+            return (& $fallbackWindow)
+        } catch {}
+    }
+    return $null
+}
+
 function Get-MyAsusWindow {
-    $p = Get-Process AsusMyASUS -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $p) { return $null }
-    return [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+    $procs = @(Get-Process AsusMyASUS -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $null }
+    $handles = @($procs | ForEach-Object { $_.MainWindowHandle })
+    $fromHandle = {
+        param($h)
+        [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    }
+    $fallback = {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        if (-not $root) { return $null }
+        $cond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::NameProperty, 'MyASUS')
+        return $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond)
+    }
+    return Get-MyAsusWindowFromCandidates -handles $handles -fromHandle $fromHandle -fallbackWindow $fallback
 }
 
 function Find-ById($win, [string]$id) {
@@ -346,7 +374,15 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
 
                 $win = Get-MyAsusWindow
-                if (-not $win) { Write-Log 'MyASUS not running; stop'; break }
+                if (-not $win) {
+                    $running = @(Get-Process AsusMyASUS -ErrorAction SilentlyContinue)
+                    if ($running.Count -gt 0) {
+                        Write-Log 'MyASUS is running but its window is not accessible (minimized/hidden or elevated); open/restore MyASUS window and retry; stop'
+                    } else {
+                        Write-Log 'MyASUS not running; stop'
+                    }
+                    break
+                }
 
                 $ok = Find-ById $win 'OKBtn'
                 if ($ok) {
@@ -582,6 +618,14 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
                 if (-not (Sleep-Stoppable $waitMs)) { Write-Log 'stop flag detected'; break }
             }
+        } catch {
+            $errMsg = $_.Exception.Message
+            $errType = $_.Exception.GetType().Name
+            $lineInfo = ''
+            if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
+                $lineInfo = " (line $($_.InvocationInfo.ScriptLineNumber))"
+            }
+            Write-Log "UNHANDLED ERROR${lineInfo}: ${errType}: ${errMsg}"
         } finally {
             Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
             Write-Log '=== redeem loop end ==='

@@ -197,9 +197,61 @@ Invoke-Test 'test_single_instance_mutex_blocks_second_worker' {
     }
 }
 
+Invoke-Test 'test_window_lookup_skips_zero_handles_and_uses_uwp_fallback' {
+    $seen = New-Object System.Collections.ArrayList
+    $fromHandle = {
+        param($h)
+        [void]$seen.Add($h)
+        if ($h -eq [IntPtr]::Zero) { throw 'hwnd cannot be IntPtr.Zero or null.' }
+        return "WIN_$h"
+    }
+    $fallback = { return 'UWP_MYASUS_WIN' }
+    $got = Get-MyAsusWindowFromCandidates -handles @([IntPtr]::Zero, [IntPtr]::Zero) -fromHandle $fromHandle -fallbackWindow $fallback
+    Assert-Equal $got 'UWP_MYASUS_WIN' 'zero handles should fall back to UWP root window lookup'
+    Assert-Equal $seen.Count 0 'FromHandle must never be invoked with IntPtr.Zero'
+}
+
+Invoke-Test 'test_window_lookup_picks_first_nonzero_handle' {
+    $seen = New-Object System.Collections.ArrayList
+    $fromHandle = {
+        param($h)
+        [void]$seen.Add($h)
+        if ($h -eq [IntPtr]::Zero) { throw 'hwnd cannot be IntPtr.Zero or null.' }
+        return "WIN_$h"
+    }
+    $fallback = { return 'SHOULD_NOT_USE_FALLBACK' }
+    $got = Get-MyAsusWindowFromCandidates -handles @([IntPtr]::Zero, [IntPtr]12345) -fromHandle $fromHandle -fallbackWindow $fallback
+    Assert-Equal $got 'WIN_12345' 'should select first non-zero window handle'
+    Assert-Equal $seen.Count 1 'FromHandle should only be called once for the non-zero handle'
+}
+
+Invoke-Test 'test_window_lookup_returns_null_when_all_zero_and_no_fallback' {
+    $fromHandle = {
+        param($h)
+        if ($h -eq [IntPtr]::Zero) { throw 'hwnd cannot be IntPtr.Zero or null.' }
+        return "WIN_$h"
+    }
+    $got = Get-MyAsusWindowFromCandidates -handles @([IntPtr]::Zero) -fromHandle $fromHandle -fallbackWindow { $null }
+    Assert-True ($null -eq $got) 'should return null cleanly when minimized/hidden without throwing'
+}
+
+Invoke-Test 'test_get_myasus_window_does_not_throw_on_zero_mainwindowhandle' {
+    function Get-Process {
+        param($Name, $ErrorAction)
+        return [PSCustomObject]@{ Id = 12272; MainWindowHandle = [IntPtr]::Zero }
+    }
+    $threw = $false
+    try {
+        $null = Get-MyAsusWindow
+    } catch {
+        $threw = $true
+    }
+    Assert-True (-not $threw) 'Get-MyAsusWindow must not throw when AsusMyASUS MainWindowHandle is IntPtr.Zero'
+}
+
 if ($failures -gt 0) {
     Write-Host ("FAILED: {0} test(s)" -f $failures)
     exit 1
 }
-Write-Host 'ALL 8 TESTS PASSED'
+Write-Host 'ALL 12 TESTS PASSED'
 exit 0
