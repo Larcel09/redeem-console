@@ -357,6 +357,16 @@ function Test-IsBackendFailure([string]$apiHint = '', [string]$result = '') {
     return $false
 }
 
+function Test-IsFatalRedeemError([string]$result = '') {
+    if ([string]::IsNullOrWhiteSpace($result)) {
+        return $false
+    }
+    if ($result -match 'Check number error|Invalid check number|already (?:been )?redeemed|has been redeemed|(?:coupon|code|promotion|event)\s+(?:has\s+)?expired|(?:promotion|event)\s+has\s+ended') {
+        return $true
+    }
+    return $false
+}
+
 function Get-BackoffMs(
     [int]$sleepMs,
     [int]$maxBackoffMs,
@@ -437,6 +447,49 @@ function Dismiss-ModalDialog($win) {
         try { Invoke-El $cancel; return $true } catch {}
     }
     return $false
+}
+
+function Get-FailureDialogText(
+    $initialNames,
+    [scriptblock]$refreshNames = $null,
+    [string]$selectedName = '',
+    [int]$maxRetries = 3,
+    [int]$retryDelayMs = 80
+) {
+    $errPattern = 'Redemption failed|Can''t redeem|backend|Error message|Check number|Please try again|invalid|failed|expired|already|error'
+    $ignoreRe = '^(OK|Confirm|Cancel|Close|Submit|Send|Back|Home|Device Settings|System Diagnosis|System Update|My ASUS Devices|Message Center|Recommended|Customer Support|Settings|User Center|User Center Selected|Member exclusive coupons|Redeem NOW!?)$'
+    $trimmedSelected = (($selectedName -replace '\s+', ' ').Trim())
+
+    $names = @($initialNames)
+    $errHits = @($names | Where-Object { $_ -and $_ -match $errPattern } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ } | Select-Object -Unique)
+
+    if ($errHits.Count -eq 0 -and $refreshNames -and $maxRetries -gt 0) {
+        for ($r = 0; $r -lt $maxRetries; $r++) {
+            if ($r -gt 0 -and $retryDelayMs -gt 0) {
+                Start-Sleep -Milliseconds $retryDelayMs
+            }
+            try {
+                $fresh = @(& $refreshNames)
+                if ($fresh.Count -gt 0) {
+                    $names = $fresh
+                }
+            } catch {}
+            $errHits = @($names | Where-Object { $_ -and $_ -match $errPattern } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ } | Select-Object -Unique)
+            if ($errHits.Count -gt 0) { break }
+        }
+    }
+
+    if ($errHits.Count -eq 0) {
+        $errHits = @(
+            $names |
+                ForEach-Object { ($_ -replace '\s+', ' ').Trim() } |
+                Where-Object { $_ -and $_ -notmatch $ignoreRe -and (-not $trimmedSelected -or $_ -ne $trimmedSelected) } |
+                Select-Object -Unique |
+                Select-Object -Last 3
+        )
+    }
+
+    return (($errHits | Select-Object -First 4) -join ' | ')
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -669,12 +722,12 @@ if ($MyInvocation.InvocationName -ne '.') {
                     }
                     $ok = Find-ById $win 'OKBtn'
                     if ($ok) {
-                        $errHits = @($names | Where-Object { $_ -match 'Redemption failed|backend|Error message|Please try again|invalid|Invalid|failed|expired|already' } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Select-Object -Unique)
-                        if ($errHits.Count -eq 0) {
-                            $ignoreRe = '^(OK|Cancel|Close|Submit|Send|User Center|Member exclusive coupons|Redeem NOW!?)$'
-                            $errHits = @($names | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ -and $_ -notmatch $ignoreRe -and $_ -ne $selectedName } | Select-Object -Last 3)
-                        }
-                        $result = 'failed: ' + (($errHits | Select-Object -First 3) -join ' | ')
+                        $errText = Get-FailureDialogText -initialNames $names -refreshNames {
+                            $wNow = Get-MyAsusWindow
+                            if ($wNow) { return (Get-VisibleNames $wNow) }
+                            return @()
+                        } -selectedName $selectedName
+                        $result = 'failed: ' + $errText
                         try { Invoke-El $ok; Write-Log "attempt ${attempt}: dismissed failure dialog" } catch {}
                         Start-Sleep -Milliseconds 150
                         break
@@ -717,6 +770,10 @@ if ($MyInvocation.InvocationName -ne '.') {
                     $apiHint = Get-RecentApiHint $submitAt
                     if ($apiHint) {
                         Write-Log "attempt ${attempt}: api_hint=$apiHint"
+                    }
+                    if (Test-IsFatalRedeemError $result) {
+                        Write-Log "stopping: non-retryable redemption error detected ($result); verify CN/SN or coupon status before retrying"
+                        break
                     }
                     if (Test-IsBackendFailure $apiHint $result) {
                         $consecBackendFail++

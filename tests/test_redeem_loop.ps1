@@ -269,9 +269,72 @@ Invoke-Test 'test_window_lookup_runs_ordered_fallbacks_pid_then_enum_then_name' 
     Assert-Equal $gotSecond 'ENUM_WINDOWS_MATCH' 'second fallback (EnumWindows) should run when first returns null'
 }
 
+Invoke-Test 'test_failure_dialog_text_refreshes_on_stale_initial_names' {
+    $calls = [ref]0
+    $stale = @('Customer Support', 'User Center Selected', 'Settings')
+    $refresh = {
+        $calls.Value++
+        if ($calls.Value -eq 1) {
+            return @('Customer Support', 'User Center Selected', 'Settings', 'Confirm')
+        }
+        return @(
+            'Customer Support',
+            'User Center Selected',
+            'Settings',
+            'Redemption failed',
+            "Can't redeem. Please provide the below error message and report this issue in MyASUS Feedback hub.",
+            'Error message:',
+            'Check number error',
+            'Confirm'
+        )
+    }
+    $got = Get-FailureDialogText -initialNames $stale -refreshNames $refresh -selectedName 'Google AI Pro Plan' -maxRetries 3 -retryDelayMs 1
+    Assert-Equal $calls.Value 2 'should retry refresh until dialog error text appears'
+    Assert-True ($got -match 'Redemption failed') ("expected Redemption failed in '$got'")
+    Assert-True ($got -match 'Check number error') ("expected Check number error in '$got'")
+    Assert-True ($got -notmatch 'Customer Support|Confirm') ("must not leak sidebar or Confirm button into '$got'")
+}
+
+Invoke-Test 'test_failure_dialog_text_uses_initial_names_without_refresh_when_already_present' {
+    $calls = [ref]0
+    $initial = @(
+        'Redemption failed',
+        "Can't redeem. Error message: We're experiencing an issue on the backend. Please try again later.",
+        'Confirm'
+    )
+    $refresh = {
+        $calls.Value++
+        return @('SHOULD_NOT_BE_CALLED')
+    }
+    $got = Get-FailureDialogText -initialNames $initial -refreshNames $refresh -retryDelayMs 1
+    Assert-Equal $calls.Value 0 'must not refresh when initial names already contain dialog error text'
+    Assert-True ($got -match 'Redemption failed' -and $got -match 'backend') ("unexpected text '$got'")
+}
+
+Invoke-Test 'test_failure_dialog_text_fallback_ignores_sidebar_and_confirm' {
+    $names = @('Customer Support', 'User Center Selected', 'Settings', 'Google AI Pro Plan', 'Unexpected promo notice', 'Confirm')
+    $got = Get-FailureDialogText -initialNames $names -selectedName 'Google AI Pro Plan' -maxRetries 0
+    Assert-Equal $got 'Unexpected promo notice' 'fallback should exclude sidebar chrome, Confirm, and selected coupon name'
+}
+
+Invoke-Test 'test_fatal_redeem_error_matches_check_number_and_permanent_rejections' {
+    Assert-True (Test-IsFatalRedeemError "failed: Redemption failed | Can't redeem. | Error message: | Check number error") 'Check number error must be fatal'
+    Assert-True (Test-IsFatalRedeemError 'failed: Redemption failed | Invalid check number') 'Invalid check number must be fatal'
+    Assert-True (Test-IsFatalRedeemError 'failed: This coupon has already been redeemed') 'already been redeemed must be fatal'
+    Assert-True (Test-IsFatalRedeemError 'failed: Coupon has expired') 'expired coupon must be fatal'
+    Assert-True (Test-IsFatalRedeemError 'failed: Promotion has ended') 'ended promotion must be fatal'
+}
+
+Invoke-Test 'test_fatal_redeem_error_ignores_retryable_backend_and_transient_errors' {
+    Assert-True (-not (Test-IsFatalRedeemError "failed: Redemption failed | Error message: We're experiencing an issue on the backend. Please try again later.")) 'backend error must stay retryable'
+    Assert-True (-not (Test-IsFatalRedeemError "failed: We are verifying this device's eligibility. Try redeeming again in 24 hours.")) '24h eligibility message is not matched as check-number fatal'
+    Assert-True (-not (Test-IsFatalRedeemError 'timeout')) 'timeout must stay retryable'
+    Assert-True (-not (Test-IsFatalRedeemError '')) 'empty result must not be fatal'
+}
+
 if ($failures -gt 0) {
     Write-Host ("FAILED: {0} test(s)" -f $failures)
     exit 1
 }
-Write-Host 'ALL 13 TESTS PASSED'
+Write-Host 'ALL 18 TESTS PASSED'
 exit 0
