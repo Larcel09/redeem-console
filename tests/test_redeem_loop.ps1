@@ -43,7 +43,7 @@ Invoke-Test 'test_classify_membertoken_invalid_json_hresult' {
     $lines = @(
         '[2026/12/03 01:10:06.913 <1>] <Start:175> MemberToken :Invalid JSON string. (Exception from HRESULT: 0x83750007) @'
     )
-    $got = Classify-AsusApiLines $lines $since
+    $got = Resolve-AsusApiLines $lines $since
     Assert-Equal $got 'MemberToken non-JSON/rate-limit (0x83750007)' 'MemberToken 0x83750007'
 }
 
@@ -52,7 +52,7 @@ Invoke-Test 'test_classify_membertoken_missing_json_field_hresult' {
     $lines = @(
         '[2026/12/01 13:11:29.846 <1>] <Start:175> MemberToken :JSON value not found. (Exception from HRESULT: 0x83750009) @'
     )
-    $got = Classify-AsusApiLines $lines $since
+    $got = Resolve-AsusApiLines $lines $since
     Assert-Equal $got 'MemberToken missing JSON field (0x83750009)' 'MemberToken 0x83750009'
 }
 
@@ -61,7 +61,7 @@ Invoke-Test 'test_classify_commonredeem_invalid_json_without_membertoken' {
     $lines = @(
         '[2026/12/03 00:26:49.920 <1>] <Start:242> CommonRedeem :Invalid JSON string. (Exception from HRESULT: 0x83750007) @'
     )
-    $got = Classify-AsusApiLines $lines $since
+    $got = Resolve-AsusApiLines $lines $since
     Assert-Equal $got 'CommonRedeem backend non-JSON (0x83750007)' 'CommonRedeem 0x83750007'
 }
 
@@ -70,7 +70,7 @@ Invoke-Test 'test_classify_commonredeem_transport_error' {
     $lines = @(
         '[2026/12/02 12:00:05.000 <1>] <Start:242> CommonRedeem :An error occurred while sending the request. @'
     )
-    $got = Classify-AsusApiLines $lines $since
+    $got = Resolve-AsusApiLines $lines $since
     Assert-Equal $got 'CommonRedeem backend/network error' 'CommonRedeem transport error'
     Assert-True (Test-IsBackendFailure $got 'failed: Redemption failed') 'Test-IsBackendFailure true for transport error'
     Assert-True (-not (Test-IsBackendFailure '' 'failed: Invalid redemption code')) 'Test-IsBackendFailure false for non-backend error'

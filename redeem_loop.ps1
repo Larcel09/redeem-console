@@ -272,7 +272,7 @@ function Get-VisibleNames($win) {
     return $names
 }
 
-function Sleep-Stoppable([int]$ms) {
+function Wait-Stoppable([int]$ms) {
     $left = [Math]::Max(0, $ms)
     while ($left -gt 0) {
         if (Test-Path $stopFile) { return $false }
@@ -283,7 +283,7 @@ function Sleep-Stoppable([int]$ms) {
     return -not (Test-Path $stopFile)
 }
 
-function Classify-AsusApiLines($lines, [datetime]$since) {
+function Resolve-AsusApiLines($lines, [datetime]$since) {
     # Note: \u672a\u627e\u5230 JSON matches MyASUS AsusApi_*.log's literal non-JSON error marker.
     $cutoff = $since.AddSeconds(-2)
     $best = ''
@@ -341,7 +341,7 @@ function Get-RecentApiHint(
         if (-not $alog) { return '' }
         $count = [Math]::Max(1, $tailLines)
         $tail = Get-Content -LiteralPath $alog.FullName -Tail $count -Encoding UTF8 -ErrorAction SilentlyContinue
-        return Classify-AsusApiLines $tail $since
+        return Resolve-AsusApiLines $tail $since
     } catch {
         return ''
     }
@@ -434,7 +434,7 @@ function Select-ActivationUrl([string]$clipText, [string]$preClipText) {
     return $null
 }
 
-function Dismiss-ModalDialog($win) {
+function Close-ModalDialog($win) {
     if (-not $win) { return $false }
     foreach ($id in @('OKBtn', 'CancelBtn')) {
         $btn = Find-ById $win $id
@@ -570,11 +570,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                     Write-Log 'target coupon missing, navigating to User Center -> coupons'
                     $uc = Find-ByName $win 'User Center'
                     if ($uc) { try { Invoke-El $uc } catch {} }
-                    if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable 600)) { Write-Log 'stop flag detected'; break }
                     $win = Get-MyAsusWindow
                     $coupon = Find-ByName $win 'Member exclusive coupons'
                     if ($coupon) { try { Invoke-El $coupon } catch {} }
-                    if (-not (Sleep-Stoppable 1800)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable 1800)) { Write-Log 'stop flag detected'; break }
                     $win = Get-MyAsusWindow
                     $target = Find-TargetCouponItem $win $couponMatch
                 }
@@ -586,7 +586,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                         Write-Log "target coupon missing $missingTarget times; stopping (no Gemini/Google AI coupon)"
                         break
                     }
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -598,28 +598,28 @@ if ($MyInvocation.InvocationName -ne '.') {
                     Write-Log "attempt ${attempt}: selected coupon $selectedName"
                 } catch {
                     Write-Log "attempt ${attempt}: coupon select failed: $($_.Exception.Message)"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
-                if (-not (Sleep-Stoppable 600)) { Write-Log 'stop flag detected'; break }
+                if (-not (Wait-Stoppable 600)) { Write-Log 'stop flag detected'; break }
                 $win = Get-MyAsusWindow
                 $redeem = Find-ById $win 'RedeemItemButton'
                 if (-not $redeem) {
                     Write-Log "attempt ${attempt}: detail redeem button missing; wait"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
                 $redeemName = $redeem.Current.Name
                 if ($redeemName -notmatch 'Redeem') {
                     Write-Log "attempt ${attempt}: detail button is '$redeemName', not Redeem NOW; wait"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
                 Write-Log "attempt ${attempt}: click $redeemName"
                 try { Invoke-El $redeem } catch {
                     Write-Log "attempt ${attempt}: redeem click failed: $($_.Exception.Message)"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -634,7 +634,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 if (Test-Path $stopFile) { Write-Log 'stop flag detected'; break }
                 if (-not $edit) {
                     Write-Log "attempt ${attempt}: CN dialog not found"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -663,9 +663,9 @@ if ($MyInvocation.InvocationName -ne '.') {
                 if (-not $cnOk) {
                     Write-Log "attempt ${attempt}: CN readback mismatch ('$readback' != '$cn'); aborting submit"
                     $win = Get-MyAsusWindow
-                    if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog after mismatch" }
+                    if (Close-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog after mismatch" }
                     $consecFail++
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -679,15 +679,15 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
                 if (-not $send) {
                     Write-Log "attempt ${attempt}: Send button not found"
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
                 if (-not $send.Current.IsEnabled) {
                     Write-Log "attempt ${attempt}: Send button disabled (IsEnabled=False); aborting submit"
                     $win = Get-MyAsusWindow
-                    if (Dismiss-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog while Send disabled" }
+                    if (Close-ModalDialog $win) { Write-Log "attempt ${attempt}: dismissed CN dialog while Send disabled" }
                     $consecFail++
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -701,9 +701,9 @@ if ($MyInvocation.InvocationName -ne '.') {
                 } catch {
                     Write-Log "attempt ${attempt}: Send failed: $($_.Exception.Message)"
                     $win = Get-MyAsusWindow
-                    Dismiss-ModalDialog $win | Out-Null
+                    Close-ModalDialog $win | Out-Null
                     $consecFail++
-                    if (-not (Sleep-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
+                    if (-not (Wait-Stoppable $sleepMs)) { Write-Log 'stop flag detected'; break }
                     continue
                 }
 
@@ -794,7 +794,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     $consecFail = 0
                     $consecBackendFail = 0
                 }
-                if (-not (Sleep-Stoppable $waitMs)) { Write-Log 'stop flag detected'; break }
+                if (-not (Wait-Stoppable $waitMs)) { Write-Log 'stop flag detected'; break }
             }
         } catch {
             $errMsg = $_.Exception.Message
